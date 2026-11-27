@@ -57,7 +57,10 @@ weight serves the whole batch.
 
 **Attention-side HC mixer** (`stage_mix`, bf16 MFMA): RMS norm of the 4 branches, the low-rank (320) down projection
 with SiLU, the up projection and sigmoid gates, the gated mean of the branches -> block input `x[t]` (2560), plus the
-combine-gate partials.
+combine-gate partials. The down GEMV is split over 10 K slices of 1024; with 4, 8 or 16 rows (`MIX_BRANCH`, also in
+the MTP draft) over 4 slices, one per branch, so a down CTA reduces its own rows' rstd and applies it to the GEMV
+output instead of waiting for the residual stream's sum-of-squares partials. That rounds the normalized input as
+`bf16(h * (1 + w))` before the GEMV, so these widths are not bitwise the 10-slice split.
 
 **GDN layer** (linear attention):
 

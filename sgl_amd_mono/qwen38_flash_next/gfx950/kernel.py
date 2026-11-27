@@ -973,15 +973,6 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
             def mix_ks(src):
                 return LY.MIX_BRANCH_KSPLIT if mix_branch(src) else LY.MIX_KSPLIT
 
-            def mix_shift(src):
-                """Branch split: the down tasks (84) end where the previous stage's 160 CTAs start, so the up tasks
-                run on exactly those CTAs (default: down right past them)."""
-                return LY.MIX_SHIFT if mix_branch(src) else 0
-
-            def mix_dt(src):
-                """Down tasks of the mix of src."""
-                return LY.MIX_DOWN_RG * mix_ks(src)
-
             # ---- hyper-connection mix
             def stage_mix(layer, hc, src, p_norm, p_down, p_up, x_out=None, *, base):
                 """x[t] = mean_b sigmoid(W_up silu(W_down Hn[t] / HC))_b * Hn[t]_b -> mailbox mixx [T][2560];
@@ -990,7 +981,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                 NKC_D = HC_DIM // 64
                 BR = mix_branch(src)
                 MKS = mix_ks(src)
-                MDT = mix_dt(src)
+                MDT = LY.mix_down_tasks(BR)
                 CPT = NKC_D // MKS  # 16 chunks = 1024 K per slice (BR: 40 = one branch)
                 CPW = CPT // WAVES
                 SLICE_Q = CPT * 16  # quads of a slice row
@@ -1033,31 +1024,25 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                     assert (TPT % 64 == 0 or TPT == 32) and SLICE_Q % TPT == 0
                     NIQ = SLICE_Q // TPT
                     bt = tid // TPT
+                    hitems = [(bt, tid % TPT + TPT * i) for i in range(NIQ)]
                 for i in range_constexpr(0 if BR else NIQ):
                     # affine in i: the poll addresses share base registers
-                    if const_expr(NQ % THREADS == 0 and THREADS % SLICE_Q == 0):
+                    if const_expr(NQ % THREADS == 0):
                         hitems.append(
                             (tid // SLICE_Q + (THREADS // SLICE_Q) * i, tid % SLICE_Q)
                         )
-                    elif const_expr(NQ % THREADS == 0):
-                        q = tid + i * THREADS
-                        hitems.append((q // SLICE_Q, q % SLICE_Q))
                     else:
                         q = fx.min(tid + i * THREADS, NQ - 1)
                         hitems.append((q // SLICE_Q, q % SLICE_Q))
-                if const_expr(BR):
-                    hitems = [(bt, tid % TPT + TPT * i) for i in range(NIQ)]
                 # BR at T = 16 (20 quads a thread): rounds of BRQ quads, the norm weights loaded with their round
                 BRQ = NIQ if NIQ <= 10 else 5
-                if const_expr(BR):
-                    # branch slice: no rstd before the GEMV. The down CTA holds its whole branch: the sum of squares of
-                    # each row's branch, reduced over the CTA (fixed order), scales the GEMV output (rstd is a
-                    # per-(t, branch) scalar and the GEMV linear); only down CTAs read H (below)
-                    pass
-                elif const_expr(src[0] == "embed"):
+                # BR: no rstd before the GEMV. The down CTA holds its whole branch: the sum of squares of each row's
+                # branch, reduced over the CTA (fixed order), scales the GEMV output (rstd is a per-(t, branch) scalar
+                # and the GEMV linear); only down CTAs read H (below)
+                if const_expr(not BR and src[0] == "embed"):
                     embed_rstd(src)
                     hvs = h_quads(src, [(t, k0 // 4 + j) for t, j in hitems])
-                else:
+                elif const_expr(not BR):
                     # one poll round: this wave's sum-of-squares partials (rstd of its (t, b) combos) + the H quads
                     _, haddr, skind, saddr, npart = src
                     NC = 4 * NT
@@ -1226,12 +1211,12 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                                 else red_rows(0, WAVES, b, t),
                             )
                         if const_expr(BR):
-                            # the gate tile also publishes rstd[t][branch] for the up epilogue (the injp slot past the
-                            # slices)
+                            # the gate tile also publishes rstd[t][branch] for the up epilogue (injp slice
+                            # MIX_RSTD_SLICE, past the branch split's slices)
                             if tid < NT:
                                 put(
                                     mb(layer, hc + ".injp"),
-                                    ((LY.MIX_KSPLIT - 1) * NT + tid) * 4 + ks_d,
+                                    (LY.MIX_RSTD_SLICE * NT + tid) * 4 + ks_d,
                                     br_rstd(tid),
                                 )
                 # ---- up + branch mean: task u covers outputs [16u, 16u+16) of all 4 branches, all tokens
@@ -1276,7 +1261,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                         [
                             (
                                 mb(layer, hc + ".injp"),
-                                (LY.MIX_KSPLIT - 1) * NT * 4 + fx.min(tid, 4 * NT - 1),
+                                LY.MIX_RSTD_SLICE * NT * 4 + fx.min(tid, 4 * NT - 1),
                                 1,
                                 tid < 4 * NT,
                             )
@@ -1288,6 +1273,8 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                     for i0 in range_constexpr(0, NI, ICH):
                         ii = list(range(i0, min(i0 + ICH, NI)))
                         extra = rspec + hspec if i0 == 0 else []
+                        # rstd's word: right after this round's K-slice partials
+                        r_at = len(ii) * MKS
                         parts = poll(
                             [
                                 (
@@ -1307,7 +1294,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                                 lds_st(
                                     xi,
                                     MIX_RSTD + tid,
-                                    parts[len(parts) - len(hspec) - 1][0],
+                                    parts[r_at][0],
                                 )
                         if const_expr(src[0] == "mb" and i0 == 0):
                             for p_ in range_constexpr(NOP):
@@ -5093,7 +5080,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                     LY.P_HCA_NORM,
                     LY.P_HCA_DOWN,
                     LY.P_HCA_UP,
-                    base=LY.MIXA_BASE + mix_shift(src),
+                    base=LY.MIXA_BASE + LY.mix_shift(mix_branch(src)),
                 )
                 tid = fresh(tid0)
                 lane = tid % 64
@@ -5167,7 +5154,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                 lane = tid % 64
                 wave = tid // 64
                 h1 = ("mb", mb(li, "h1"), "mb", mb(li, "h1ssq"), LY.NPART)
-                mbase = LY.mixm_base(kind, NT) + mix_shift(h1)
+                mbase = LY.mixm_base(kind, NT) + LY.mix_shift(mix_branch(h1))
                 stage_mix(
                     li, "m", h1, LY.P_HCM_NORM, LY.P_HCM_DOWN, LY.P_HCM_UP, base=mbase
                 )
