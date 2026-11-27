@@ -329,8 +329,9 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
     QI_OFF = W0 + 64  # scores: [4 S][QS] words of index q rows
     PREP_OFF = W0  # prep scratch
     PREP_KEYS = W0 + 1024  # index-key ring of a request's tokens: [L][128] f32
-    # inline index prep (layout.qsa_inline): scores' own compressed keys [R CN][64] words past the q rows
-    QI_INLINE = LY.qsa_inline(NT)
+    # inline index prep, only with the index-chain hoist (without it, at 3-8 draft decode rows, it measured slower):
+    # scores' own compressed keys [R CN][64] words past the q rows
+    QI_INLINE = QH is not None
     CK_OFF = QI_OFF + 4 * NT * 68
     CK_NK1 = L // 4 + 1  # groups that can complete in L tokens
     CK_NG = R * CK_NK1
@@ -5255,20 +5256,6 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                             (stage_qsa_proj, "r123"),
                             (stage_qsa_prep, "qk"),
                             (stage_qsa_tail,),
-                            (stage_qsa_attn,),
-                            (stage_qsa_prep, "writes"),
-                            (stage_qsa_merge,),
-                        ]
-                    elif const_expr(QI_INLINE):
-                        # inline index prep: the scores CTAs compute qi / the batch's compressed keys; the ring /
-                        # rope-position / compressed-key stores after the attention (qsa_idx_writes)
-                        qsa_order = [
-                            (stage_qsa_proj,),
-                            (stage_qsa_prep, "qk"),
-                            (stage_qsa_tail,),
-                            (stage_qsa_scores,),
-                            (stage_qsa_select,),
-                            (stage_qsa_merge_select,),
                             (stage_qsa_attn,),
                             (stage_qsa_prep, "writes"),
                             (stage_qsa_merge,),
