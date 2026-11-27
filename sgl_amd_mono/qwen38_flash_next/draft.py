@@ -34,13 +34,8 @@ hyper-connection mixers, router and input-fusion projections packed for the MFMA
 tiles, and the FP8 projections SGLang keeps row-major, zero-padded in AITER's
 shuffle.
 
-The draft's vocab projection reads an FP8 copy of the lm_head (``_DraftHead``,
-``gfx950/draft_head``): the draft's logits only pick its proposals, so the copy
-halves the bytes each draft step's lm_head reads (1.27 GB in bf16) and only the
-acceptance sees it; the target verifies with the bf16 lm_head. SGLang hands the
-draft the target's lm_head after the build (``set_lm_head_from_target``), so the
-spec wraps that and requantizes when the weight changes (+0.64 GB).
-``SGLANG_AMD_MONO_QWEN38_DRAFT_HEAD_FP8=0`` keeps the bf16 lm_head.
+The draft's lm_head is an FP8 copy (``_DraftHead``, README section 6), requantized
+when SGLang hands the draft the target's lm_head (``set_lm_head_from_target``).
 """
 
 from __future__ import annotations
@@ -236,7 +231,7 @@ class _DraftHead:
             "monokernel qwen38_flash_next MTP draft: FP8 lm_head copy %s (%.2f GB) "
             "for the draft's proposals; the target verifies with the bf16 lm_head",
             tuple(self.weight.shape),
-            self.weight.numel() / 2**30,
+            (self.weight.numel() + 4 * self.scale.numel()) / 1e9,
         )
 
     def current(self) -> bool:
@@ -272,9 +267,7 @@ class _DraftHead:
             or not out.is_contiguous()
         ):
             out = None
-        return draft_head.gemv(
-            x.to(torch.bfloat16), self.weight, self.scale, torch.float32, out=out
-        )
+        return draft_head.gemv(x.to(torch.bfloat16), self.weight, self.scale, out=out)
 
 
 class _Draft:

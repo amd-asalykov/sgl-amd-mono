@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The FP8 draft lm_head (W8A16 GEMV) against its dequantized fp32 reference."""
+"""The FP8 draft lm_head: the W8A16 GEMV against its dequantized fp32 reference, and
+the draft's copy follows the model's lm_head (requantized when it changes, the bf16
+head for a graph captured with a stale copy)."""
+
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -17,8 +21,30 @@ def test_gemv_matches_dequantized_reference(rows):
     q, s = draft_head.quantize_rows(w)
     x = torch.randn(rows, k, device="cuda").to(torch.bfloat16)
     ref = x.float() @ (q.float() * s[:, None]).t()
-    got = draft_head.gemv(x, q, s, torch.float32)
+    got = draft_head.gemv(x, q, s)
     torch.testing.assert_close(got, ref, atol=2e-3, rtol=2e-3)
-    if rows <= 32:
-        ids = draft_head.gemv_argmax(x, q, s)
-        assert (ids == got.argmax(1)).float().mean() >= 0.99
+    out = torch.empty_like(got)
+    assert draft_head.gemv(x, q, s, out=out) is out and torch.equal(out, got)
+
+
+def test_draft_head_follows_the_lm_head():
+    from sgl_amd_mono.qwen38_flash_next.draft import _DraftHead
+
+    def weight(seed):
+        g = torch.Generator(device="cuda").manual_seed(seed)
+        return (torch.randn(4096, 2560, generator=g, device="cuda") * 0.02).bfloat16()
+
+    lm = SimpleNamespace(lm_head=SimpleNamespace(weight=weight(0)))
+    head = _DraftHead(lm)
+    assert head.current() and head.weight is not None  # quantized on first use
+    q0 = head.weight
+    assert head.current() and head.weight is q0  # unchanged weight: no requantize
+    lm.lm_head.weight = weight(1)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        stale = head.current()  # changed during a capture: the bf16 head
+    assert not stale
+    assert head.current() and head.weight is not q0  # requantized outside a capture
+    x = torch.randn(2, 2560, device="cuda").bfloat16()
+    ref = x.float() @ (head.weight.float() * head.scale[:, None]).t()
+    torch.testing.assert_close(head.project(x), ref, atol=2e-3, rtol=2e-3)

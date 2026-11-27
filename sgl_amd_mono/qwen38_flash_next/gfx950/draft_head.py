@@ -9,11 +9,9 @@ vocab row: half the bytes of the bf16 GEMM each draft step reads (0.64 GB, not
 accumulated in fp32, the scale applied once a row. The target verify keeps the
 bf16 lm_head.
 
-``gemv`` writes the full [rows, vocab] logits in the dtype SGLang's lm_head path
-returns, so everything after the projection (SGLang's top-1 kernels, NaN checks,
-draft probabilities) is unchanged. ``gemv_argmax`` is the fused variant that
-returns the top-1 ids without writing the logits (micro-benchmarks only: SGLang
-takes the argmax of the logits itself).
+``gemv`` writes the full [rows, vocab] fp32 logits (what SGLang's logits buffer
+holds), so everything after the projection (SGLang's top-1 kernels, NaN checks,
+draft probabilities) is unchanged.
 """
 
 from __future__ import annotations
@@ -42,19 +40,21 @@ def quantize_rows(weight: torch.Tensor, chunk: int = 16384):
 
 
 @triton.jit
-def _gemv_tile(
+def _gemv_kernel(
     X,
     W,
     S,
+    O,
     sx,
+    so,
     M,
     N,
     K: tl.constexpr,
-    pid,
     BM: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
 ):
+    pid = tl.program_id(0)
     rn = pid * BN + tl.arange(0, BN)
     rm = tl.arange(0, BM)
     rk = tl.arange(0, BK)
@@ -73,65 +73,11 @@ def _gemv_tile(
         )
         acc = tl.dot(x, tl.trans(w.to(tl.bfloat16)), acc)
     scale = tl.load(S + rn, mask=nmask, other=0.0)
-    return acc * scale[None, :], rm, rn, nmask
-
-
-@triton.jit
-def _gemv_kernel(
-    X,
-    W,
-    S,
-    O,
-    sx,
-    so,
-    M,
-    N,
-    K: tl.constexpr,
-    BM: tl.constexpr,
-    BN: tl.constexpr,
-    BK: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    acc, rm, rn, nmask = _gemv_tile(X, W, S, sx, M, N, K, pid, BM, BN, BK)
     tl.store(
         O + rm[:, None] * so + rn[None, :],
-        acc.to(O.dtype.element_ty),
+        acc * scale[None, :],
         mask=(rm[:, None] < M) & nmask[None, :],
     )
-
-
-@triton.jit
-def _gemv_argmax_kernel(
-    X,
-    W,
-    S,
-    PV,
-    PI,
-    sx,
-    M,
-    N,
-    K: tl.constexpr,
-    NT,
-    BM: tl.constexpr,
-    BN: tl.constexpr,
-    BK: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    acc, rm, rn, nmask = _gemv_tile(X, W, S, sx, M, N, K, pid, BM, BN, BK)
-    acc = tl.where(nmask[None, :], acc, -float("inf"))
-    v = tl.max(acc, axis=1)
-    i = tl.argmax(acc, axis=1) + pid * BN
-    tl.store(PV + rm * NT + pid, v, mask=rm < M)
-    tl.store(PI + rm * NT + pid, i, mask=rm < M)
-
-
-@triton.jit
-def _argmax_finalize_kernel(PV, PI, OUT, NT, BT: tl.constexpr):
-    row = tl.program_id(0)
-    t = tl.arange(0, BT)
-    v = tl.load(PV + row * NT + t, mask=t < NT, other=-float("inf"))
-    j = tl.argmax(v, axis=0)
-    tl.store(OUT + row, tl.load(PI + row * NT + j).to(tl.int64))
 
 
 def _config(m: int):
@@ -144,27 +90,19 @@ def _config(m: int):
     return bm, 128, 256, 4
 
 
-def gemv(
-    x: torch.Tensor,
-    w_q: torch.Tensor,
-    w_s: torch.Tensor,
-    out_dtype=torch.bfloat16,
-    out: torch.Tensor | None = None,
-    cfg=None,
-):
+def gemv(x: torch.Tensor, w_q: torch.Tensor, w_s: torch.Tensor, out=None):
+    """fp32 logits [rows, N] = bf16 x [rows, K] . (e4m3 w_q [N, K] * w_s [N])^T, into
+    ``out`` when given (fp32, contiguous, [rows, N])."""
     m, k = x.shape
     n = w_q.shape[0]
     assert x.stride(1) == 1 and w_q.is_contiguous() and k == w_q.shape[1]
     if out is None:
-        out = torch.empty((m, n), dtype=out_dtype, device=x.device)
+        out = torch.empty((m, n), dtype=torch.float32, device=x.device)
+    assert out.dtype == torch.float32 and out.stride(1) == 1
     if m == 0:
         return out
-    bm, bn, bk, nw = cfg or _config(m)
+    bm, bn, bk, nw = _config(m)  # bm >= m: one tile of rows
     assert k % bk == 0
-    if m > bm:  # rows beyond one tile: one launch a tile of rows
-        for i in range(0, m, bm):
-            gemv(x[i : i + bm], w_q, w_s, out=out[i : i + bm], cfg=cfg)
-        return out
     _gemv_kernel[(triton.cdiv(n, bn),)](
         x,
         w_q,
@@ -181,34 +119,3 @@ def gemv(
         num_warps=nw,
     )
     return out
-
-
-def gemv_argmax(x: torch.Tensor, w_q: torch.Tensor, w_s: torch.Tensor, cfg=None):
-    m, k = x.shape
-    n = w_q.shape[0]
-    bm, bn, bk, nw = cfg or _config(m)
-    assert m <= bm and k % bk == 0
-    nt = triton.cdiv(n, bn)
-    pv = torch.empty((m, nt), dtype=torch.float32, device=x.device)
-    pi = torch.empty((m, nt), dtype=torch.int32, device=x.device)
-    ids = torch.empty((m,), dtype=torch.int64, device=x.device)
-    _gemv_argmax_kernel[(nt,)](
-        x,
-        w_q,
-        w_s,
-        pv,
-        pi,
-        x.stride(0),
-        m,
-        n,
-        k,
-        nt,
-        BM=bm,
-        BN=bn,
-        BK=bk,
-        num_warps=nw,
-    )
-    _argmax_finalize_kernel[(m,)](
-        pv, pi, ids, nt, BT=triton.next_power_of_2(nt), num_warps=8
-    )
-    return ids

@@ -209,7 +209,10 @@ One launch per draft step, same grid and mechanisms:
 1. Input fusion (`stage_mtp_fusion`): `fc_embedding(norm(embed(token)))` broadcast to the 4 branches plus
    `fc_hidden(norm(target residual streams))` per branch.
 2. The draft's QSA layer and its MoE (same stages as above).
-3. The draft's HC mixer; SGLang's logits processor samples the next draft token.
+3. The draft's HC mixer; SGLang's logits processor samples the next draft token, from an FP8 copy of the lm_head
+   (`gfx950/draft_head.py`, W8A16, a scale a vocab row, +0.64 GB): the draft's logits only pick its proposals, so
+   only the acceptance sees it; the target verifies with the bf16 lm_head. `SGLANG_AMD_MONO_QWEN38_DRAFT_HEAD_FP8=0`
+   keeps the bf16 lm_head.
 
 Extend runs R x 4 rows, each decode step R x 1. Monokernel API 1 routes a draft model by the target's verify key,
 which the draft never runs, so `draft.py` installs a wrapper in front of the draft model's forward at build. It
