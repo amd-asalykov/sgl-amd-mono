@@ -3081,7 +3081,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
             def stage_qsa_proj(layer, part="all"):
                 """The fused q|gate / KV / index projection: part "all" (plain order: tile bid + i G), or with the
                 index-chain hoist (QH) "r0" (tile (bid + k0) % QP_RG: KV and index tiles in round 0) then, after the
-                chain, "r123" (tile 256 + m of the CTAs [0, ch0), m = bid + i ch0)."""
+                chain, "r123" (tile 256 + m of the CTAs [0, sbase), m = bid + i sbase)."""
                 qsplit = (
                     LY.QP_RG_QKV,
                     ptr(layer, LY.P_IP),
@@ -3102,23 +3102,23 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                     return
                 if const_expr(part == "r123"):
                     EXTRA = LY.QP_RG - G
-                    if bid < QH.ch0:
+                    if bid < QH.sbase:
                         act_gemm8(
                             lambda: stage_act8(mb(layer, "a.mixx")),
                             None,
                             None,
                             QH.nti,
                             lambda i: (
-                                (G + fx.min(bid + i * QH.ch0, EXTRA - 1) + QH.k0)
+                                (G + fx.min(bid + i * QH.sbase, EXTRA - 1) + QH.k0)
                                 % LY.QP_RG
                             ),
                             emit8_bf_rows(mb(layer, "qp"), LY.QP_ROWS // 2),
                             split=qsplit,
                             live=None
-                            if EXTRA % QH.ch0 == 0
+                            if EXTRA % QH.sbase == 0
                             else (
                                 lambda i: (
-                                    (bid + i * QH.ch0 < EXTRA)
+                                    (bid + i * QH.sbase < EXTRA)
                                     if i + 1 == QH.nti
                                     else None
                                 )
@@ -3137,13 +3137,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                         LY.QP_ROWS // 2,
                         valid=lambda i: bid + i * G < LY.QP_RG,
                     ),
-                    split=(
-                        LY.QP_RG_QKV,
-                        ptr(layer, LY.P_IP),
-                        ptr(layer, LY.P_IP_S),
-                        ptr(layer, LY.P_IP2),
-                        ptr(layer, LY.P_IP2_S),
-                    ),
+                    split=qsplit,
                 )
 
             def heads_norm_rope(
@@ -3223,8 +3217,8 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                 return xext
 
             def stage_qsa_prep(layer, part="all"):
-                """part "qk": the attention q heads and the KV head(s); "idx": the index q / key ring / compression
-                (with the index-chain hoist, on the chain CTAs QH.pidx + r); "all": both (plain order)."""
+                """part "qk": the attention q heads and the KV head(s); "writes" (inline index prep, stage
+                qsa_idx_writes): the index-key ring / RoPE-position / compressed-key stores; "all": both (plain order)."""
                 qp = mb(layer, "qp")
                 r_cos = _rsrc(ptr(GI, LY.G_COS))
                 ptask = placed(LY.PREP_BASE)
@@ -3321,9 +3315,9 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                     WR = part == "writes"
                     itask = (
                         placed(
-                            LY.PREP_BASE + LY.PREP_IDX_CTA0 if QH is None else QH.pidx
+                            LY.PREP_BASE + LY.PREP_IDX_CTA0 if QH is None else QH.sbase
                         )
-                        if part in ("idx", "writes")
+                        if WR
                         else ptask - LY.PREP_IDX_CTA0
                     )
                     if (itask >= 0) & (itask < R):
@@ -5245,165 +5239,58 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                     tid = fresh(tid0)
                     lane = tid % 64
                     wave = tid // 64
-                if const_expr(kind == "qsa" and QH is None and not QI_INLINE):
-                    stage_qsa_proj(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_prep(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_scores(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_select(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_merge_select(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    # after the selection stages, so a CTA's scores / select tasks never wait for its tail task
-                    stage_qsa_tail(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_attn(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_merge(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                if const_expr(kind == "qsa" and QH is None and QI_INLINE):
-                    # inline index prep: the scores CTAs compute qi / the batch's compressed keys; the ring / rope-position /
-                    # compressed-key stores after the selection (qsa_idx_writes)
-                    stage_qsa_proj(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_prep(li, "qk")
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_tail(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_scores(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_select(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_merge_select(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_attn(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_prep(li, "writes")
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_merge(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                if const_expr(kind == "qsa" and QH is not None and not QI_INLINE):
-                    # index-chain hoist: KV / index tiles, the index chain on the chain CTAs, then the q|gate tiles,
-                    # the q / KV prep and the tail chunk (every poll waits on an earlier stage of this sequence)
-                    stage_qsa_proj(li, "r0")
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_prep(li, "idx")
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_scores(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_select(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_merge_select(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_proj(li, "r123")
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_prep(li, "qk")
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_tail(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_attn(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_merge(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                if const_expr(kind == "qsa" and QH is not None and QI_INLINE):
-                    # index-chain hoist + inline index prep (the scores' first-level loads ahead of round 0)
-                    qpre = scores_pre(li)
-                    stage_qsa_proj(li, "r0")
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_scores(li, qpre)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_select(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_merge_select(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_proj(li, "r123")
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_prep(li, "qk")
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_tail(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_attn(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_prep(li, "writes")
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_merge(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
+                if const_expr(kind == "qsa"):
+                    # (stage, args) in program order; every poll waits on an earlier stage of this sequence
+                    if const_expr(QH is not None):
+                        # index-chain hoist (always with the inline index prep): qsa_proj round 0 (KV / index
+                        # tiles), the index chain on the chain CTAs, then the q|gate tiles, the q / KV prep, the
+                        # tail, the attention, and the index-key stores after every read of them; the scores'
+                        # first-level loads are issued ahead of round 0
+                        qpre = scores_pre(li)
+                        qsa_order = [
+                            (stage_qsa_proj, "r0"),
+                            (stage_qsa_scores, qpre),
+                            (stage_qsa_select,),
+                            (stage_qsa_merge_select,),
+                            (stage_qsa_proj, "r123"),
+                            (stage_qsa_prep, "qk"),
+                            (stage_qsa_tail,),
+                            (stage_qsa_attn,),
+                            (stage_qsa_prep, "writes"),
+                            (stage_qsa_merge,),
+                        ]
+                    elif const_expr(QI_INLINE):
+                        # inline index prep: the scores CTAs compute qi / the batch's compressed keys; the ring /
+                        # rope-position / compressed-key stores after the attention (qsa_idx_writes)
+                        qsa_order = [
+                            (stage_qsa_proj,),
+                            (stage_qsa_prep, "qk"),
+                            (stage_qsa_tail,),
+                            (stage_qsa_scores,),
+                            (stage_qsa_select,),
+                            (stage_qsa_merge_select,),
+                            (stage_qsa_attn,),
+                            (stage_qsa_prep, "writes"),
+                            (stage_qsa_merge,),
+                        ]
+                    else:
+                        # the tail after the selection stages, so a CTA's scores / select tasks never wait for its
+                        # tail task
+                        qsa_order = [
+                            (stage_qsa_proj,),
+                            (stage_qsa_prep,),
+                            (stage_qsa_scores,),
+                            (stage_qsa_select,),
+                            (stage_qsa_merge_select,),
+                            (stage_qsa_tail,),
+                            (stage_qsa_attn,),
+                            (stage_qsa_merge,),
+                        ]
+                    for si in range_constexpr(len(qsa_order)):
+                        qsa_order[si][0](li, *qsa_order[si][1:])
+                        tid = fresh(tid0)
+                        lane = tid % 64
+                        wave = tid // 64
                 stage_out_proj(li, src, kind)
                 tid = fresh(tid0)
                 lane = tid % 64
