@@ -92,13 +92,10 @@ combine-gate partials.
 6. `stage_qsa_merge`: combine the chunk partials, sigmoid output gate.
 7. `stage_out_proj`: per-row FP8 quantization, W8A8 `o_proj`, HC combine.
 
-With 1 or 2 requests (`layout.qsa_hoist`, 1-8 rows) the index chain goes first: qsa_proj's round 0 holds the KV and
-index tiles, the chain (scores, select, merge-select) runs on the CTAs `[sbase, 256)` right after it, and the q / gate
-tiles of the later rounds run on the CTAs `[0, sbase)` after the chain. The index prep runs inside the scores there:
-every scores CTA normalizes and ropes the index q rows and compresses the groups completing in the batch itself, and
-the ring / RoPE-position / compressed-key stores move to `stage_qsa_prep(..., "writes")` after the attention, once
-every read of them is done. Every wait still targets an earlier stage of the layer's one stage order, so the
-outputs are bitwise those of the plain order.
+With 1 or 2 requests (`layout.qsa_hoist`) the index chain goes first: qsa_proj's round 0 holds the KV and index
+tiles, the chain (index prep of request r on CTA `pidx + r`, scores, select, merge-select) runs on the CTAs `[ch0, 256)`
+right after it, and the q / gate tiles of the later rounds run on the CTAs `[0, ch0)` after the chain. Every wait still
+targets an earlier stage of the layer's one stage order, so the outputs are bitwise those of the plain order.
 
 **MoE block:**
 
