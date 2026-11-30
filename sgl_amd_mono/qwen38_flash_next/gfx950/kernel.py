@@ -2094,13 +2094,15 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                 )
 
             # ---- GDN: conv + recurrence over the T tokens
-            def stage_core(layer):
+            def stage_core(layer, before=None):
                 """Task (value head h, V-row split s), all R requests: conv1d over each request's L tokens (+ per-step
                 conv windows), b/a projections, l2norm, gated delta rule token by token on the register-resident state
                 of the request (state after every token -> intermediate_ssm[request row][step]); og[t] = o * w *
                 sigmoid(z) and per-split sum of squares. NORM_IN_OP: og is published un-normalized with per (row, task)
                 (ssq, max |og|) and out_proj applies the gated-RMS rstd; else the head's split ssq partials are exchanged
-                here (a put + poll between core tasks) and og is normalized."""
+                here (a put + poll between core tasks) and og is normalized.
+                before: a stage run after the task's loads are issued (TP > 1: the in_proj tile), so they land
+                during it."""
                 is_core = bid < C_TASKS
                 ip = mb(layer, "ip")
                 bc = fx.min(bid, C_TASKS - 1)
@@ -2236,67 +2238,15 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                     is_core,
                     R * issm_row * (2 if ssm_bf16 else 4),
                 )
+                if const_expr(before is not None):
+                    before()
                 if is_core:
                     mixx = mb(layer, "a.mixx")
                     for q, wba in bav:
                         lds_st(xi, C_BA + q, wba)
-                    if tid < NCH:
-                        xw = poll(
-                            [
-                                (ip, t * (GM.IP_ROWS // 2) + ch // 2, 1)
-                                for t in range(NT)
-                            ]
-                        )
-                        for r_ in range_constexpr(R):
-                            win = list(cst[r_])
-                            for j_ in range_constexpr(L):
-                                xlo, xhi = bf2_f32(xw[r_ * L + j_][0])
-                                win.append((ch % 2 == 0).select(xlo, xhi))
-                            for j_ in range_constexpr(L):
-                                t = r_ * L + j_
-                                acc = (
-                                    cw[0] * win[j_]
-                                    + cw[1] * win[j_ + 1]
-                                    + cw[2] * win[j_ + 2]
-                                    + cw[3] * win[j_ + 3]
-                                )
-                                lds_st(
-                                    xs,
-                                    C_Q + t * 288 + tid,
-                                    bf_round(acc * sigmoid(acc)),
-                                )
-                                for k_ in range_constexpr(3):
-                                    bo.buffer_store(
-                                        fx.Float32(win[j_ + 1 + k_]).to(fx.BFloat16),
-                                        r_ic,
-                                        r_ * IC_ROW
-                                        + j_ * IC_STEP
-                                        + ch * IC_DIM
-                                        + k_ * IC_WIN,
-                                    )
-                    if (tid >= NCH) & (tid < NCH + ROWS):
-                        zr = (
-                            GM.KEY_DIM * 2
-                            + GM.VAL_DIM
-                            + h * GDN_DK
-                            + s * ROWS
-                            + (tid - NCH)
-                        )
-                        zw = poll(
-                            [
-                                (ip, t * (GM.IP_ROWS // 2) + zr // 2, 1)
-                                for t in range(NT)
-                            ]
-                        )
-                        for t in range_constexpr(NT):
-                            zlo, zhi = bf2_f32(zw[t][0])
-                            lds_st(
-                                xs,
-                                C_Z + t * 32 + (tid - NCH),
-                                (zr % 2 == 0).select(zlo, zhi),
-                            )
                     gpu.barrier()
-                    # wave t (per token): b/a dot products with x[t], q/k l2 norms and k.q -> LDS scalars
+                    # wave t (per token): the b/a dot products with x[t] -> the beta / decay LDS scalars. x is the
+                    # mix_a output, ready before in_proj: done ahead of the poll of the in_proj outputs
                     dtb = fx.Float32(
                         bo.buffer_load(
                             _rsrc(ptr(layer, LY.P_DT_BIAS)), h, vec_width=1, dtype=T.f32
@@ -2363,27 +2313,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                                         pb = pb + acc_
                                     else:
                                         pa = pa + acc_
-                            qv = [
-                                lds_ld(xs, C_Q + t * 288 + lane + 64 * i)
-                                for i in range(2)
-                            ]
-                            kv = [
-                                lds_ld(xs, C_Q + t * 288 + 128 + lane + 64 * i)
-                                for i in range(2)
-                            ]
-                            sqq = qv[0] * qv[0] + qv[1] * qv[1]
-                            sqk = kv[0] * kv[0] + kv[1] * kv[1]
-                            dqk = qv[0] * kv[0] + qv[1] * kv[1]
-                            sqq, sqk, dqk, pb, pa = (
-                                wave_sum(v_) for v_ in (sqq, sqk, dqk, pb, pa)
-                            )
-                            rq = _rsq(sqq + 1e-6) * (GDN_DK**-0.5)
-                            rk = _rsq(sqk + 1e-6)
-                            for i in range_constexpr(2):
-                                lds_st(xs, C_Q + t * 288 + lane + 64 * i, qv[i] * rq)
-                                lds_st(
-                                    xs, C_Q + t * 288 + 128 + lane + 64 * i, kv[i] * rk
-                                )
+                            pb, pa = wave_sum(pb), wave_sum(pa)
                             # AITER's per-token quant: s = amax / 448, q = x * (1 / s)
                             pb = pb * (am * (1.0 / 448.0)) * sb
                             pa = pa * (am * (1.0 / 448.0)) * sa
@@ -2396,6 +2326,86 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                                 )
                                 lds_st(xs, C_SC + t * 4, sigmoid(bf_round(pb)))
                                 lds_st(xs, C_SC + t * 4 + 1, _exp(nega * sp))
+                    if tid < NCH:
+                        xw = poll(
+                            [
+                                (ip, t * (GM.IP_ROWS // 2) + ch // 2, 1)
+                                for t in range(NT)
+                            ]
+                        )
+                        for r_ in range_constexpr(R):
+                            win = list(cst[r_])
+                            for j_ in range_constexpr(L):
+                                xlo, xhi = bf2_f32(xw[r_ * L + j_][0])
+                                win.append((ch % 2 == 0).select(xlo, xhi))
+                            for j_ in range_constexpr(L):
+                                t = r_ * L + j_
+                                acc = (
+                                    cw[0] * win[j_]
+                                    + cw[1] * win[j_ + 1]
+                                    + cw[2] * win[j_ + 2]
+                                    + cw[3] * win[j_ + 3]
+                                )
+                                lds_st(
+                                    xs,
+                                    C_Q + t * 288 + tid,
+                                    bf_round(acc * sigmoid(acc)),
+                                )
+                                for k_ in range_constexpr(3):
+                                    bo.buffer_store(
+                                        fx.Float32(win[j_ + 1 + k_]).to(fx.BFloat16),
+                                        r_ic,
+                                        r_ * IC_ROW
+                                        + j_ * IC_STEP
+                                        + ch * IC_DIM
+                                        + k_ * IC_WIN,
+                                    )
+                    if (tid >= NCH) & (tid < NCH + ROWS):
+                        zr = (
+                            GM.KEY_DIM * 2
+                            + GM.VAL_DIM
+                            + h * GDN_DK
+                            + s * ROWS
+                            + (tid - NCH)
+                        )
+                        zw = poll(
+                            [
+                                (ip, t * (GM.IP_ROWS // 2) + zr // 2, 1)
+                                for t in range(NT)
+                            ]
+                        )
+                        for t in range_constexpr(NT):
+                            zlo, zhi = bf2_f32(zw[t][0])
+                            lds_st(
+                                xs,
+                                C_Z + t * 32 + (tid - NCH),
+                                (zr % 2 == 0).select(zlo, zhi),
+                            )
+                    gpu.barrier()
+                    # wave t (per token): q/k l2 norms and k.q of the conv outputs -> LDS
+                    for t0 in range_constexpr(0, NT, WAVES):
+                        if wave + t0 < NT:
+                            t = wave + t0
+                            qv = [
+                                lds_ld(xs, C_Q + t * 288 + lane + 64 * i)
+                                for i in range(2)
+                            ]
+                            kv = [
+                                lds_ld(xs, C_Q + t * 288 + 128 + lane + 64 * i)
+                                for i in range(2)
+                            ]
+                            sqq = qv[0] * qv[0] + qv[1] * qv[1]
+                            sqk = kv[0] * kv[0] + kv[1] * kv[1]
+                            dqk = qv[0] * kv[0] + qv[1] * kv[1]
+                            sqq, sqk, dqk = (wave_sum(v_) for v_ in (sqq, sqk, dqk))
+                            rq = _rsq(sqq + 1e-6) * (GDN_DK**-0.5)
+                            rk = _rsq(sqk + 1e-6)
+                            for i in range_constexpr(2):
+                                lds_st(xs, C_Q + t * 288 + lane + 64 * i, qv[i] * rq)
+                                lds_st(
+                                    xs, C_Q + t * 288 + 128 + lane + 64 * i, kv[i] * rk
+                                )
+                            if lane == 0:
                                 lds_st(xs, C_SC + t * 4 + 2, dqk * rq * rk)
                     gpu.barrier()
                     nw = fx.Float32(
@@ -5837,11 +5847,16 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                 lane = tid % 64
                 wave = tid // 64
                 if const_expr(kind == "gdn"):
-                    stage_in_proj(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_core(li)
+                    if const_expr(TPW > 1):
+                        # every core CTA also runs an in_proj tile (TP 4: one a CTA): the core issues its state /
+                        # conv / b/a loads first, they land during the tile
+                        stage_core(li, before=lambda: stage_in_proj(li))
+                    else:
+                        stage_in_proj(li)
+                        tid = fresh(tid0)
+                        lane = tid % 64
+                        wave = tid // 64
+                        stage_core(li)
                     tid = fresh(tid0)
                     lane = tid % 64
                     wave = tid // 64
