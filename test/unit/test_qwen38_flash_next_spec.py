@@ -118,7 +118,7 @@ def _qsa_steps(monkeypatch):
 class _DraftRunner:
     """A DraftRunner whose launch records the steps it took."""
 
-    L_ext, max_reqs = q38.TOKENS, q38.MAX_R
+    L_ext, max_reqs, tp = q38.TOKENS, q38.MAX_R, 1
 
     def __init__(self):
         self.launched = []

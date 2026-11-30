@@ -35,7 +35,9 @@ tiles, and the FP8 projections SGLang keeps row-major, zero-padded in AITER's
 shuffle.
 
 The draft's lm_head is an FP8 copy (``_DraftHead``, README section 6), requantized
-when SGLang hands the draft the target's lm_head (``set_lm_head_from_target``).
+when SGLang hands the draft the target's lm_head (``set_lm_head_from_target``). At
+TP > 1 it is the rank's vocab shard; the copy returns the shard's bf16 logits for
+SGLang's logits all-gather.
 """
 
 from __future__ import annotations
@@ -133,9 +135,11 @@ SGLANG_READS = {
     "srt/distributed/parallel_state.py": ("cpu_group",),
 }
 
-# the TP sizes the draft launch serves: TP > 1 drafts run SGLang's MTP forward (the
-# draft launch does not run at TP > 1 yet)
-TP_SIZES = (1,)
+# the TP sizes the draft launch serves: the target's. At TP > 1 the launch runs the
+# rank's shard of the MTP layer (QSA q heads and KV head, MoE intermediate) with the
+# all-reduces and the vocab-sharded embedding exchange inside the kernel; the
+# logits are all-gathered by SGLang's logits processor, as for its own draft
+TP_SIZES = target.TP_SIZES
 
 # The draft runs on its own QSA backends whatever --speculative-draft-attention-backend
 # says (speculative/draft_utils.py stamps them "qsa"); the launch writes their caches.
@@ -212,8 +216,11 @@ class _DraftHead:
     docstring). It writes fp32 logits, into the step's logits buffer when the
     shapes match (the processor then returns them as they are)."""
 
-    def __init__(self, lm):
+    def __init__(self, lm, *, tp: int):
         self.lm = lm
+        # TP > 1: the lm_head is the rank's vocab shard; the projection returns bf16
+        # logits of the shard for SGLang's all-gather (see the module docstring)
+        self.tp = int(tp)
         self.quant_method = _Fp8HeadMethod()
         self.weight = self.scale = None
         self.source = None
@@ -282,6 +289,12 @@ class _DraftHead:
         from sgl_amd_mono.qwen38_flash_next.gfx950 import draft_head
 
         out, self.out = self.out, None
+        if self.tp > 1:
+            # the shard's logits, gathered by the logits processor (bf16, as the bf16
+            # head's are, so its symmetric-memory all-gather takes them)
+            return draft_head.gemv(
+                x.to(torch.bfloat16), self.weight, self.scale, out_dtype=torch.bfloat16
+            )
         n = self.weight.shape[0]
         if (
             out is None
@@ -290,7 +303,13 @@ class _DraftHead:
             or not out.is_contiguous()
         ):
             out = None
-        return draft_head.gemv(x.to(torch.bfloat16), self.weight, self.scale, out=out)
+        return draft_head.gemv(
+            x.to(torch.bfloat16),
+            self.weight,
+            self.scale,
+            out_dtype=torch.float32,
+            out=out,
+        )
 
 
 class _Draft:
@@ -301,7 +320,7 @@ class _Draft:
         self.seen: set = set()
         self.backend_checked: set = set()
         on = os.environ.get(DRAFT_HEAD_FP8_ENV, "1") == "1"
-        self.head = _DraftHead(lm) if on else None
+        self.head = _DraftHead(lm, tp=runner.tp) if on else None
         self.routes: dict = {}  # TP > 1: each draft step key's agreed verdict
 
     def lockstep(self, key, ok: bool) -> bool:

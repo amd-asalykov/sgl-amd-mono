@@ -823,15 +823,6 @@ class DraftRunner(_Base):
         self.compile_in_lockstep((R, S), [build])
         return self._keep(key, (self._upload(rows), build))
 
-    def refuse_tp_launch(self) -> None:
-        """The MTP draft launch does not run at TP > 1 yet: every TP > 1 draft launch
-        is refused (SGLang's MTP forward drafts instead)."""
-        if self.tp > 1:
-            raise NotImplementedError(
-                f"Qwen3.8-Flash-Next monokernel: TP {self.tp} draft launches are not "
-                "implemented yet"
-            )
-
     def launch(self, fb, hidden_states: torch.Tensor):
         """A draft step -> (the draft mixer's output x [S, HIDDEN], the
         hyper-connection hidden states [S, HC_DIM])."""

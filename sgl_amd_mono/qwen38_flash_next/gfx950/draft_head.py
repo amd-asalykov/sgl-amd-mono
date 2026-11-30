@@ -9,9 +9,9 @@ vocab row: half the bytes of the bf16 GEMM each draft step reads (0.64 GB, not
 accumulated in fp32, the scale applied once a row. The target verify keeps the
 bf16 lm_head.
 
-``gemv`` writes the full [rows, vocab] fp32 logits (what SGLang's logits buffer
-holds), so everything after the projection (SGLang's top-1 kernels, NaN checks,
-draft probabilities) is unchanged.
+``gemv`` writes the full [rows, vocab] logits (fp32, what SGLang's logits buffer
+holds; bf16 for a TP rank's vocab shard), so everything after the projection
+(SGLang's top-1 kernels, NaN checks, draft probabilities) is unchanged.
 """
 
 from __future__ import annotations
@@ -75,7 +75,7 @@ def _gemv_kernel(
     scale = tl.load(S + rn, mask=nmask, other=0.0)
     tl.store(
         O + rm[:, None] * so + rn[None, :],
-        acc * scale[None, :],
+        (acc * scale[None, :]).to(O.dtype.element_ty),
         mask=(rm[:, None] < M) & nmask[None, :],
     )
 
@@ -90,15 +90,16 @@ def _config(m: int):
     return bm, 128, 256, 4
 
 
-def gemv(x: torch.Tensor, w_q: torch.Tensor, w_s: torch.Tensor, out=None):
-    """fp32 logits [rows, N] = bf16 x [rows, K] . (e4m3 w_q [N, K] * w_s [N])^T, into
-    ``out`` when given (fp32, contiguous, [rows, N])."""
+def gemv(x: torch.Tensor, w_q: torch.Tensor, w_s: torch.Tensor, *, out_dtype, out=None):
+    """Logits [rows, N] = bf16 x [rows, K] . (e4m3 w_q [N, K] * w_s [N])^T in
+    ``out_dtype`` (fp32 for SGLang's logits buffer; bf16 for a TP rank's shard, which
+    SGLang all-gathers), into ``out`` when given (``out_dtype``, contiguous, [rows, N])."""
     m, k = x.shape
     n = w_q.shape[0]
     assert x.stride(1) == 1 and w_q.is_contiguous() and k == w_q.shape[1]
     if out is None:
-        out = torch.empty((m, n), dtype=torch.float32, device=x.device)
-    assert out.dtype == torch.float32 and out.stride(1) == 1
+        out = torch.empty((m, n), dtype=out_dtype, device=x.device)
+    assert out.dtype == out_dtype and out.stride(1) == 1
     if m == 0:
         return out
     bm, bn, bk, nw = _config(m)  # bm >= m: one tile of rows

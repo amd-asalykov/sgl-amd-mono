@@ -22,10 +22,16 @@ def test_gemv_matches_dequantized_reference(rows):
     q, s = draft_head.quantize_rows(w)
     x = torch.randn(rows, k, device="cuda").to(torch.bfloat16)
     ref = x.float() @ (q.float() * s[:, None]).t()
-    got = draft_head.gemv(x, q, s)
+    got = draft_head.gemv(x, q, s, out_dtype=torch.float32)
     torch.testing.assert_close(got, ref, atol=2e-3, rtol=2e-3)
     out = torch.empty_like(got)
-    assert draft_head.gemv(x, q, s, out=out) is out and torch.equal(out, got)
+    assert draft_head.gemv(
+        x, q, s, out_dtype=torch.float32, out=out
+    ) is out and torch.equal(out, got)
+    # a TP rank's shard logits: the same accumulation, rounded to bf16 at the store
+    assert torch.equal(
+        draft_head.gemv(x, q, s, out_dtype=torch.bfloat16), got.bfloat16()
+    )
 
 
 def test_draft_head_follows_the_lm_head():
@@ -43,7 +49,7 @@ def test_draft_head_follows_the_lm_head():
         ) and torch.equal(head.scale, s)
 
     lm = SimpleNamespace(lm_head=SimpleNamespace(weight=weight(0)))
-    head = _DraftHead(lm)
+    head = _DraftHead(lm, tp=1)
     assert head.current() and head.weight is not None  # quantized on first use
     q0, s0 = head.weight, head.scale
     assert head.current() and head.weight is q0  # unchanged weight: no requantize
