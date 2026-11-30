@@ -204,11 +204,19 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
     issm_row, ple_ist_row, ictx_row = key.issm_row, key.ple_ist_row, key.ictx_row
     iconv_strides = (key.iconv.step, key.iconv.channel, key.iconv.window, key.iconv.row)
     fault_site, fault_after = key.fault_site, key.fault_after
+    # TP: the rank's shard geometry (``layout.geom``); the rank is a kernel argument.
+    # The stages still run the TP 1 shapes, so a TP > 1 build serves the plumbing
+    # (compile) tests only: the runners refuse to launch it.
+    TPW = key.tp
     R, L = nreq, ntok
     NT = R * L
     assert 1 <= R <= MAX_R and 1 <= NT <= MAX_T
     n_layers = len(plan)
-    regions, _ = scratch_layout(n_layers + 2, NT, R)
+    regions, _ = scratch_layout(n_layers + 2, NT, R, TPW)
+    # the symmetric peer buffer (TP > 1): laid out for MAX_T rows whatever NT, so
+    # every launch of a runner finds its regions and the guard's flags at the same
+    # offsets
+    PEER = LY.peer_layout(TPW, MAX_T)
     G = BLOCKS
     NCT = (NT + 15) // 16  # MFMA column tiles of the S rows
     KPH = LY.kphases(NT)  # K phases of the K=2560 activation GEMMs
@@ -223,7 +231,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
     # ssq / max |og| partials; no put + poll between core tasks. S >= 16 keeps the norm in the core (neutral there).
     NORM_IN_OP = NT <= 8
     # the core then writes 2 og_amax words per (row, core task); the scratch holds MAX_CORE_SPLIT per (row, head)
-    assert not NORM_IN_OP or 2 * LY.core_split(NT) <= LY.MAX_CORE_SPLIT
+    assert not NORM_IN_OP or 2 * LY.core_split(NT, 1) <= LY.MAX_CORE_SPLIT
     # OP_KS: out_proj K parts staged one after the other (og [S][6144 / OP_KS]; S = 32:
     # three parts keep the weights in registers); OG_BATCH: og polls per round
     if QB:
@@ -252,7 +260,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
     # QSA index-chain hoist (layout.qsa_hoist; None: the plain qsa_proj order)
     QH = LY.qsa_hoist(R, L) if "qsa" in plan else None
     IC_STEP, IC_DIM, IC_WIN, IC_ROW = iconv_strides
-    CSPLIT = LY.core_split(NT)
+    CSPLIT = LY.core_split(NT, 1)
     C_ROWS, C_TASKS, C_RPT, C_KPT, C_RED = LY.core_geom(CSPLIT)
     RED_SLOT = WAVES * 64 * 4  # words of one (tile, column tile) accumulator slot
     KPG = LY.gu_kphases(NT)  # K phases (CTA halves) of the MoE gate/up
@@ -372,6 +380,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
         p="".join(k[0] for k in plan),
         f=int(final_mix),
         b=int(ssm_bf16),
+        **({"t": TPW} if TPW > 1 else {}),
     )
 
     @flyc.kernel(name=kernel_name, known_block_size=[THREADS, 1, 1])
@@ -382,12 +391,26 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
         scratch: Int64,
         epoch: Int64,
         launch_id: Int32,
+        sym: Int64,
+        peers: Int64,
+        rank: Int32,
     ):
         _ = keyed
-        # every wait of this launch runs under the guard (deadline, error words);
-        # TP 1: no peers, a failure stops this GPU's launch
+        # every wait of this launch runs under the guard (deadline, error words).
+        # TP 1: no peers (sym / peers / rank are 0 and unread), a failure stops this
+        # GPU's launch; TP > 1: a failure also raises this rank's flag in every
+        # peer's buffer, and a wait stops once a peer's flag is up
         with guard.scope(
-            guard.Guard(epoch, fault_site=fault_site or None, fault_after=fault_after)
+            guard.Guard(
+                epoch,
+                own=sym if TPW > 1 else None,
+                peers=peers if TPW > 1 else None,
+                rank=rank if TPW > 1 else None,
+                npes=TPW,
+                flags_offset=PEER["flags"] if TPW > 1 else 0,
+                fault_site=fault_site or None,
+                fault_after=fault_after,
+            )
         ):
             tid = fx.thread_idx.x
             bid = fx.block_idx.x
@@ -455,17 +478,20 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                 )
 
             def poll(specs, batch=POLL_MAX):
-                """specs = [(base_addr, pair index, npairs in {1, 2}[, ok])] -> [[Int32 bits]]. Entries with a false
-                (per-lane) ok are not waited for: they read pair 0 of their mailbox and return 0."""
+                """specs = [(base_addr, pair index, npairs in {1, 2}[, ok[, cm]])] -> [[Int32 bits]]. Entries with a
+                false (per-lane) ok are not waited for: they read pair 0 of their mailbox and return 0 (ok None: always
+                waited for). cm: the entry's cache modifier (default CM_DEV, the device-scope mailboxes; a peer word
+                takes CM_SYS); one batch may mix them."""
                 if const_expr(len(specs) == 0):
                     return []
                 if const_expr(len(specs) > batch):
                     return poll(specs[:batch], batch) + poll(specs[batch:], batch)
                 oks = [sp[3] if len(sp) > 3 else None for sp in specs]
+                cms = [sp[4] if len(sp) > 4 else CM_DEV for sp in specs]
 
                 def load_all():
                     words = []
-                    for sp, ok in zip(specs, oks):
+                    for sp, ok, cm in zip(specs, oks, cms):
                         b, i, n = sp[0], sp[1], sp[2]
                         if const_expr(ok is not None):
                             i = ok.select(fx.Int32(i), fx.Int32(0))
@@ -475,7 +501,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                                 fx.Int32(i) * 2,
                                 vec_width=2 * n,
                                 dtype=T.i32,
-                                cache_modifier=CM_DEV,
+                                cache_modifier=cm,
                             )
                         )
                         words += [w[e] for e in range(2 * n)]
@@ -2345,7 +2371,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                 merged attention output) is quantized per row with the scale from the producers' max |og| partials;
                 output = acc x weight row scale x activation scale. GDN under NORM_IN_OP: og arrives un-normalized and is
                 quantized with the per (row, head) factor OPINV = rstd x 448 / amax(normalized row)."""
-                optask = placed(LY.op_base(kind, NT))
+                optask = placed(LY.op_base(kind, NT, 1))
                 is_op = optask < LY.OUT_RG
                 rg = fx.min(optask, LY.OUT_RG - 1)
                 r_w = rsrc_if(ptr(layer, LY.P_OUT), is_op, HIDDEN * GDN_VAL_DIM)
@@ -5357,14 +5383,14 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                 lane = tid % 64
                 wave = tid // 64
                 h1 = ("mb", mb(li, "h1"), "mb", mb(li, "h1ssq"), LY.NPART)
-                mbase = LY.mixm_base(kind, NT) + LY.mix_shift(mix_branch(h1))
+                mbase = LY.mixm_base(kind, NT, 1) + LY.mix_shift(mix_branch(h1))
                 stage_mix(
                     li, "m", h1, LY.P_HCM_NORM, LY.P_HCM_DOWN, LY.P_HCM_UP, base=mbase
                 )
                 tid = fresh(tid0)
                 lane = tid % 64
                 wave = tid // 64
-                stage_router(li, LY.router_base(kind, NT, mix_branch(h1)))
+                stage_router(li, LY.router_base(kind, NT, mix_branch(h1), 1))
                 tid = fresh(tid0)
                 lane = tid % 64
                 wave = tid // 64
@@ -5398,11 +5424,14 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
         scratch: Int64,
         epoch: Int64,
         launch_id: Int32,
+        sym: Int64,
+        peers: Int64,
+        rank: Int32,
         stream: fx.Stream = fx.Stream(None),
     ):
         _ = keyed
-        qwen38_flash_next_kernel(h_in, h_out, ptab, scratch, epoch, launch_id).launch(
-            grid=(G,), block=(THREADS,), stream=stream
-        )
+        qwen38_flash_next_kernel(
+            h_in, h_out, ptab, scratch, epoch, launch_id, sym, peers, rank
+        ).launch(grid=(G,), block=(THREADS,), stream=stream)
 
     return launch

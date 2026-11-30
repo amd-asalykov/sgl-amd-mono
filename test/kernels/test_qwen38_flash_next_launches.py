@@ -111,7 +111,7 @@ def _moe(g) -> dict:
     dn[..., I // 2 :] = 0
     m = {"gu": shuffle_weight(gu, (16, 16)), "gu_s": gu_s,
          "dn": shuffle_weight(dn, (16, 16)), "dn_s": dn_s}  # fmt: skip
-    packing.check_moe_params(m)
+    packing.check_moe_params(m, 1)
     return m
 
 
@@ -133,7 +133,7 @@ def _proj(kind: str, g) -> dict:
 
 def _small(kind: str, ple: bool, g) -> dict:
     """A layer's small tensors by their checkpoint names in the layer."""
-    return _random({k: s for k, (_, s, _) in W._small(kind, ple).items()}, g)
+    return _random({k: s for k, (_, s, _) in W._small(kind, ple, 1).items()}, g)
 
 
 def _mixer(p: str, g) -> dict:
@@ -351,7 +351,7 @@ def target(ring):
     ngram = _ngram(g)
     runner = VerifyRunner(kinds=KINDS, layers=layers, final=final, ngram=ngram,
                           embed_w=embedding(), cos_sin=cos_sin, ntok=L, max_reqs=MAX_R,
-                          eos_token_id=EOS, device=DEV)  # fmt: skip
+                          eos_token_id=EOS, device=DEV, tp=1, rank=0)  # fmt: skip
     runner.set_deadline(30.0)
     t = SimpleNamespace(ngram=ngram, runner=runner, pools=Pools(KINDS, ring))
     t.pools.install()
@@ -372,7 +372,8 @@ def draft(ring):
     lw |= _random(W._MTP_FUSION, g) | _mixer("hyper_connection_mixer", g)
     views = packing.pack_mtp(lw, moe=_moe(g), proj=_proj("qsa", g))
     runner = DraftRunner(views=views, embed_w=embedding(), cos_sin=cos_sin, layer_id=0,
-                         ntok_extend=L, max_reqs=MAX_R, eos_token_id=EOS, device=DEV)  # fmt: skip
+                         ntok_extend=L, max_reqs=MAX_R, eos_token_id=EOS, device=DEV,
+                         tp=1, rank=0)  # fmt: skip
     runner.set_deadline(30.0)
     d = SimpleNamespace(runner=runner, pools=Pools(["qsa"], ring))
     d.pools.install()
@@ -398,7 +399,7 @@ def _mailbox(runner, key, layer: int, name: str, n: int, tag: int, whole=True):
     """The first n (value, tag) pairs of mailbox ``name`` of the launch's layer:
     (values int32 [n], tagged by this launch bool [n])."""
     S = key.nreq * key.ntok
-    w0 = LY.scratch_layout(layer + 1, S, key.nreq)[0][f"L{layer}.{name}"] // 4
+    w0 = LY.scratch_layout(layer + 1, S, key.nreq, 1)[0][f"L{layer}.{name}"] // 4
     pairs = runner.scratch[w0 : w0 + 2 * n].view(n, 2)
     ok = pairs[:, 1] == tag
     assert not whole or bool(ok.all()), f"layer {layer} {name}: stale pairs"
@@ -559,7 +560,7 @@ def _torch_moe(x: torch.Tensor, moe: dict, logits: torch.Tensor) -> torch.Tensor
     ids = torch.cat([ids, torch.full_like(ids[:, :1], N_EXPERTS)], 1)
     y = torch.zeros(x.shape[0], HIDDEN, device=x.device)
     for e in ids.unique().tolist():
-        g, u, d, gs, us, ds = packing.unshuffle_moe_expert(moe, e)
+        g, u, d, gs, us, ds = packing.unshuffle_moe_expert(moe, e, 1)
         rows, k = (ids == e).nonzero(as_tuple=True)
         xe = x[rows].float()
         mid = (F.silu(xe @ _deq(g, gs).T) * (xe @ _deq(u, us).T)).bfloat16().float()
