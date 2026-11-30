@@ -59,6 +59,7 @@ from sgl_amd_mono.common.epoch import kernel_symbol
 from sgl_amd_mono.common.ops import (
     CM_DEV,
     CM_NT,
+    CM_SYS,
     bf2_f32,
     bf16_pair,
 )
@@ -90,16 +91,12 @@ from . import layout as LY
 from .config import (
     EPS,
     GDN_DK,
-    GDN_HV,
-    GDN_KEY_DIM,
-    GDN_VAL_DIM,
     HC,
     HC_DIM,
     HC_LOWRANK,
     HIDDEN,
     MAX_R,
     MAX_T,
-    MOE_INTER,
     N_EXPERTS,
     TOPK,
     MonoBuild,
@@ -204,10 +201,16 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
     issm_row, ple_ist_row, ictx_row = key.issm_row, key.ple_ist_row, key.ictx_row
     iconv_strides = (key.iconv.step, key.iconv.channel, key.iconv.window, key.iconv.row)
     fault_site, fault_after = key.fault_site, key.fault_after
-    # TP: the rank's shard geometry (``layout.geom``); the rank is a kernel argument.
-    # The stages still run the TP 1 shapes, so a TP > 1 build serves the plumbing
-    # (compile) tests only: the runners refuse to launch it.
+    # TP: the rank's shard geometry (``layout.geom``; GM: GDN heads, QSA q heads / KV
+    # head, MoE intermediate of the rank); the rank is a kernel argument. The
+    # replicated stages (mixers, router, indexer, PLE, prelude) keep the module
+    # constants.
     TPW = key.tp
+    GM = LY.geom(TPW)
+    if TPW > 2:
+        # TP 4 needs a 64-K out_proj unit (12 chunks over 8 waves), a 2 K-words a thread
+        # GDN core (core_split 16) and 6 q heads an attention task
+        raise NotImplementedError(f"Qwen3.8-Flash-Next monokernel: TP {TPW} stages")
     R, L = nreq, ntok
     NT = R * L
     assert 1 <= R <= MAX_R and 1 <= NT <= MAX_T
@@ -217,6 +220,9 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
     # every launch of a runner finds its regions and the guard's flags at the same
     # offsets
     PEER = LY.peer_layout(TPW, MAX_T)
+    # peer words carry tag * 8 + the layer's index in the launch: the layers of a
+    # launch share its tag and its regions A / F
+    assert n_layers <= 8
     G = BLOCKS
     NCT = (NT + 15) // 16  # MFMA column tiles of the S rows
     KPH = LY.kphases(NT)  # K phases of the K=2560 activation GEMMs
@@ -231,16 +237,19 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
     # ssq / max |og| partials; no put + poll between core tasks. S >= 16 keeps the norm in the core (neutral there).
     NORM_IN_OP = NT <= 8
     # the core then writes 2 og_amax words per (row, core task); the scratch holds MAX_CORE_SPLIT per (row, head)
-    assert not NORM_IN_OP or 2 * LY.core_split(NT, 1) <= LY.MAX_CORE_SPLIT
+    assert not NORM_IN_OP or 2 * GM.HV * LY.core_split(NT, TPW) <= LY.og_amax_words(
+        NT, TPW
+    )
     # OP_KS: out_proj K parts staged one after the other (og [S][6144 / OP_KS]; S = 32:
     # three parts keep the weights in registers); OG_BATCH: og polls per round
+    # (TP 2: K = 3072, one part: 3 chunks a wave, as TP 1's two-part S = 16)
     if QB:
-        OP_KS = 1 if NT <= 8 else 2
-        S_OG = act_stride(GDN_VAL_DIM // OP_KS)
+        OP_KS = 1 if NT <= 8 or TPW > 1 else 2
+        S_OG = act_stride(GM.VAL_DIM // OP_KS)
         OG_BATCH = 12  # next to the out_proj weight vectors, no spills
     else:
-        OP_KS = 1 if NT <= 16 else 3
-        S_OG = act_stride8(GDN_VAL_DIM // OP_KS)
+        OP_KS = 1 if NT <= 16 or TPW > 1 else 3
+        S_OG = act_stride8(GM.VAL_DIM // OP_KS)
         OG_BATCH = 24 if NT <= 4 else (12 if NT <= 16 else 8)
     # in_proj / QSA proj: activation polls per round, and weight tiles in flight
     # (issued before the activation is staged)
@@ -253,15 +262,21 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
     S_HNS = act_stride(2560 if MIX_BRANCH else 1024)  # [S][slice] Hn K-slice of a mix
     S_TACT = act_stride(HC_LOWRANK)  # [S][320]
     SG = LY.dn_sg(NT)  # expert slots per down K-group
-    S_MID = act_stride(SG * MOE_INTER)  # [S][SG * 640]
+    # MoE down K of a slot (the rank's intermediate, TP 1 640): KT_FULL whole 128-K
+    # MXFP4 chunks + a DN_TAIL-K tail chunk (TP 2: 64; MXFP4 groups are 32-K)
+    MI = GM.MOE_INTER
+    KT_FULL, DN_TAIL = MI // 128, MI % 128
+    # [S][SG * I] (+ 16 zero words a row at TP: the B operand of the tail chunk's
+    # unused K lanes, so they never read past the real K)
+    S_MID = act_stride(SG * MI) + (16 if DN_TAIL else 0)
     NS_MAX = LY.max_slots(NT)
     NPAIR = LY.MOE_PAIR  # (row, expert) pairs per row
     CN = LY.cnew_slots(L)
     # QSA index-chain hoist (layout.qsa_hoist; None: the plain qsa_proj order)
-    QH = LY.qsa_hoist(R, L) if "qsa" in plan else None
+    QH = LY.qsa_hoist(R, L, TPW) if "qsa" in plan else None
     IC_STEP, IC_DIM, IC_WIN, IC_ROW = iconv_strides
-    CSPLIT = LY.core_split(NT, 1)
-    C_ROWS, C_TASKS, C_RPT, C_KPT, C_RED = LY.core_geom(CSPLIT)
+    CSPLIT = LY.core_split(NT, TPW)
+    C_ROWS, C_TASKS, C_RPT, C_KPT, C_RED = LY.core_geom(CSPLIT, GM.HV)
     RED_SLOT = WAVES * 64 * 4  # words of one (tile, column tile) accumulator slot
     KPG = LY.gu_kphases(NT)  # K phases (CTA halves) of the MoE gate/up
     S_GU = act_stride(HIDDEN // KPG)  # [S][2560 / KPG] gate/up activation rows
@@ -304,9 +319,9 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
     OUTS = W0  # small per-stage outputs ([S][16] words, merge scratch) after the GEMM (ACT dead)
     ACT = W0 + 256
     assert ACT + NT * S_OG <= TAIL_OFF, "out_proj activation does not fit LDS"
-    # GDN out_proj: [S][48] per (row, head) gated-RMS rstd x 448 / row amax (the og FP8 quantization factor)
+    # GDN out_proj: [S][HV] per (row, head) gated-RMS rstd x 448 / row amax (the og FP8 quantization factor)
     OPINV = ACT + NT * S_OG
-    assert OPINV + NT * GDN_HV <= TAIL_OFF
+    assert OPINV + NT * GM.HV <= TAIL_OFF
     assert ACT + NT * S_ACT <= TAIL_OFF
     # MoE (wave-level tasks, no accumulator exchange): small outputs at 0, then the gate/up activation (live with
     # the route tables) / the staged mid of a down group
@@ -430,6 +445,10 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                 bo.buffer_load(_rsrc(epoch), 0, vec_width=1, dtype=T.i32)
             )
             tag = step_value * LY.LAUNCH_SLOTS + launch_id + 1
+            if const_expr(TPW > 1):
+                # the peer buffer half of this launch (``layout.verify_parity``: a
+                # running launch count, 13 a verify step; a draft launch is launch 0)
+                ppar = (step_value * LY.LAUNCHES_PER_VERIFY + launch_id) & 1
 
             # ---- helpers
             def ptr(layer, slot):
@@ -478,10 +497,10 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                 )
 
             def poll(specs, batch=POLL_MAX):
-                """specs = [(base_addr, pair index, npairs in {1, 2}[, ok[, cm]])] -> [[Int32 bits]]. Entries with a
-                false (per-lane) ok are not waited for: they read pair 0 of their mailbox and return 0 (ok None: always
-                waited for). cm: the entry's cache modifier (default CM_DEV, the device-scope mailboxes; a peer word
-                takes CM_SYS); one batch may mix them."""
+                """specs = [(base_addr, pair index, npairs in {1, 2}[, ok[, cm[, tag]]])] -> [[Int32 bits]]. Entries
+                with a false (per-lane) ok are not waited for: they read pair 0 of their mailbox and return 0 (ok None:
+                always waited for). cm: the entry's cache modifier (default CM_DEV, the device-scope mailboxes; a peer
+                word takes CM_SYS); one batch may mix them. tag: the entry's tag (default the launch's)."""
                 if const_expr(len(specs) == 0):
                     return []
                 if const_expr(len(specs) > batch):
@@ -509,13 +528,15 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
 
                 nw = sum(2 * sp[2] for sp in specs)
                 okw = []
+                tgw = []
                 for sp, ok in zip(specs, oks):
                     okw += [ok] * sp[2]
+                    tgw += [sp[5] if len(sp) > 5 else None] * sp[2]
 
                 def pending(v):
                     bad = None
                     for q in range_constexpr(nw // 2):
-                        bq = v[2 * q + 1] != tag
+                        bq = v[2 * q + 1] != (tag if tgw[q] is None else tgw[q])
                         if const_expr(okw[q] is not None):
                             bq = bq & okw[q]
                         bad = bq if bad is None else (bad | bq)
@@ -634,17 +655,23 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                     )
                 )
 
-            def unit_mxfp4a(w_rsrc, s_rsrc, rg, kc, K, b_word, coef=None, sdw=None):
+            def unit_mxfp4a(
+                w_rsrc, s_rsrc, rg, kc, K, b_word, coef=None, sdw=None, kmask=None
+            ):
                 """16 rows x 128 K (chunk kc) of an expert matrix in SGLang's AITER MXFP4 layout. Weights
                 (shuffle_weight (16, 16)): the tile's 1 KB is contiguous, lane l = row l % 16, K [32 (l / 16), +32) as 4
                 words of 8 values; the MFMA K32 step s takes word s, so step s / lane group j covers K 32 j + 8 s + e (the
                 B operand from bcolq, + 4 words per step). Scales (e8m0_shuffle, 32-row x 8-group blocks, byte
                 ((((a D + kc / 2) 4 + j) 16 + c) 2 + kc % 2) 2 + b for expert row 32 a + 16 b + c, group 4 kc + j): one
-                scale per lane and chunk (group 4 kc + j)."""
+                scale per lane and chunk (group 4 kc + j). kmask (a tail chunk): lanes where it is false load
+                nothing (an offset past the descriptor's range reads zeros), take scale 0 and their B operand must be zeros."""
+                woff = ((rg * (K // 128) + kc) * 64 + lane) * 4
+                if const_expr(kmask is not None):
+                    woff = kmask.select(woff, fx.Int32(1 << 28))
                 raw = fx.Vector(
                     bo.buffer_load(
                         w_rsrc,
-                        ((rg * (K // 128) + kc) * 64 + lane) * 4,
+                        woff,
                         vec_width=4,
                         dtype=T.i32,
                         cache_modifier=CM_NT,
@@ -666,6 +693,10 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                 sw = sdw.shrui(
                     fx.Int32(8) * (fx.Int32(2) * (fx.Int32(kc) % 2) + fx.Int32(rg) % 2)
                 )
+                if const_expr(kmask is not None):
+                    # masked lanes: scale byte 0 (f32 0.0), whatever the pad scale bytes hold
+                    # (an e8m0 0xFF would make inf x 0 = NaN)
+                    sw = kmask.select(sw, fx.Int32(0))
                 return ("mxfp4a", (raw, sw), coef, b_word, None)
 
             def mma_units(acc, units, nct=NCT):
@@ -890,7 +921,9 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
 
             # ---- residual-stream sources
             # src = (kind, addr, ssq_kind, ssq_addr, nparts): kind "global" (bf16 [T][HC_DIM]), "mb" (pairs),
-            # "embed" (token embedding rows, 4 identical branches; tokens in LDS EMB_TOK)
+            # "embed" (token embedding rows, 4 identical branches; tokens in LDS EMB_TOK), "xemb" (TP > 1: the same
+            # rows from region X of this rank's peer buffer, row t at pair t * X_ROW_PAIRS; embed_rstd polls every
+            # word of every row on every CTA first, so the reads after it are plain loads)
 
             def h_words(src, t, word_idx):
                 """[(t, w) for w in word_idx] -> Int32 bf16 pairs of H (one batched poll for mailboxes)."""
@@ -911,6 +944,20 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                             )
                         )
                     return out
+                if const_expr(kind == "xemb"):
+                    r = _rsrc(addr)
+                    return [
+                        fx.Int32(
+                            bo.buffer_load(
+                                r,
+                                (t * LY.X_ROW_PAIRS + w % (HIDDEN // 2)) * 2,
+                                vec_width=1,
+                                dtype=T.i32,
+                                cache_modifier=CM_SYS,
+                            )
+                        )
+                        for w in word_idx
+                    ]
                 if const_expr(kind == "global"):
                     r = _rsrc(addr)
                     return [
@@ -944,6 +991,20 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                                 )
                             )
                         )
+                elif const_expr(kind == "xemb"):
+                    r = _rsrc(addr)
+                    ws = []
+                    for t, q in tq:
+                        v = fx.Vector(
+                            bo.buffer_load(
+                                r,
+                                (t * LY.X_ROW_PAIRS + 2 * (q % (HIDDEN // 4))) * 2,
+                                vec_width=4,
+                                dtype=T.i32,
+                                cache_modifier=CM_SYS,
+                            )
+                        )
+                        ws.append(fx.Vector.from_elements([v[0], v[2]], fx.Int32))
                 elif const_expr(kind == "global"):
                     r = _rsrc(addr)
                     ws = [
@@ -967,12 +1028,37 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                 """LDS MIX_RSTD[t][b] = rsqrt(mean(H[t, branch b]^2) + eps) of an "embed" source (every CTA): one
                 embedding row per token, identical for the 4 branches."""
                 NQ = HIDDEN // 4
+                NI = (NQ + THREADS - 1) // THREADS
+                if const_expr(src[0] == "xemb"):
+                    # TP > 1: wait for every word of every row here (batched polls of region X)
+                    xg = poll(
+                        [
+                            (
+                                src[1],
+                                t * LY.X_ROW_PAIRS
+                                + 2 * fx.min(tid + i * THREADS, NQ - 1),
+                                2,
+                                None,
+                                CM_SYS,
+                                peer_tag(0),
+                            )
+                            for t in range(NT)
+                            for i in range(NI)
+                        ]
+                    )
                 vals = []
                 for t in range_constexpr(NT):
                     acc = fx.Float32(0.0)
-                    for i in range_constexpr((NQ + THREADS - 1) // THREADS):
+                    for i in range_constexpr(NI):
                         q = tid + i * THREADS
-                        hv = h_quads(src, [(t, fx.min(q, NQ - 1))])[0]
+                        if const_expr(src[0] == "xemb"):
+                            hv = (
+                                fx.Vector.from_elements(xg[t * NI + i], fx.Int32)
+                                .bitcast(fx.BFloat16)
+                                .to(fx.Float32)
+                            )
+                        else:
+                            hv = h_quads(src, [(t, fx.min(q, NQ - 1))])[0]
                         s = (
                             hv[0] * hv[0]
                             + hv[1] * hv[1]
@@ -1077,7 +1163,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                 # BR: no rstd before the GEMV. The down CTA holds its whole branch: the sum of squares of each row's
                 # branch, reduced over the CTA (fixed order), scales the GEMV output (rstd is a per-(t, branch) scalar
                 # and the GEMV linear); only down CTAs read H (below)
-                if const_expr(not BR and src[0] == "embed"):
+                if const_expr(not BR and src[0] in ("embed", "xemb")):
                     embed_rstd(src)
                     hvs = h_quads(src, [(t, k0 // 4 + j) for t, j in hitems])
                 elif const_expr(not BR):
@@ -1411,13 +1497,129 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                             )
                     gpu.barrier()
 
+            # ---- TP all-reduce of a row-parallel partial (GDN out_proj / QSA o_proj: region A; MoE down: F), fused
+            # into the combine: the CTA of row group rg pushes its bf16-rounded [S][16] tile to slice ``rank`` of
+            # every rank's region (its own too), then each combine thread polls the W slices of its own buffer and
+            # sums them in f32 in rank order, rounded to bf16 (SGLang's RowParallel bf16 output + custom
+            # all-reduce): every rank gets the same bits, so the replicated stages after it agree. One region a
+            # kind: a launch's layers reuse it (the next layer's push of a tile needs every rank's mix of this
+            # one, which needs every rank's combine reads of this one), told apart by the layer in the word tag.
+            def peer_tag(layer):
+                return tag * 8 + layer
+
+            def peer_region(region):
+                return fx.Int64(PEER[region]) + fx.Int64(ppar) * fx.Int64(
+                    PEER["_parity"]
+                )
+
+            def peer_push(region, layer, rg, block_val):
+                """Waves w < W: tile rg's partial (block_val(p, t) -> f32 columns 2 p, 2 p + 1 of row t) to rank w's
+                region, slice ``rank``: whole 16-byte stores of 2 tagged pairs, a tile's S rows contiguous."""
+                if wave < TPW:
+                    dst = load_ptr64(peers, fx.min(wave, TPW - 1)) + peer_region(region)
+                    ptag = peer_tag(layer)
+                    tile0 = (rank * LY.OUT_RG + rg) * (MAX_T * LY.PEER_PAIRS_A_TILE)
+                    NQ2 = 4 * NT  # 16-byte stores of a tile
+                    for i0 in range_constexpr(0, NQ2, 64):
+                        q2 = lane + i0
+                        if q2 < NQ2:
+                            t = q2 // 4
+                            p = (q2 % 4) * 2
+                            a0, a1 = block_val(p, t)
+                            b0, b1 = block_val(p + 1, t)
+                            bo.buffer_store(
+                                fx.Vector.from_elements(
+                                    [
+                                        bf16_pair(a0, a1).bitcast(fx.Int32),
+                                        ptag,
+                                        bf16_pair(b0, b1).bitcast(fx.Int32),
+                                        ptag,
+                                    ],
+                                    fx.Int32,
+                                ),
+                                _rsrc(dst),
+                                (tile0 + q2 * 2) * 2,
+                                cache_modifier=CM_SYS,
+                            )
+
+            def peer_specs(region, layer, rg, t, p):
+                """Poll specs of the W slices of pair p (columns 16 rg + 2 p, + 1) of row t in this rank's buffer."""
+                own = sym + peer_region(region)
+                ptag = peer_tag(layer)
+                return [
+                    (
+                        own,
+                        ((src * LY.OUT_RG + rg) * MAX_T + t) * LY.PEER_PAIRS_A_TILE + p,
+                        1,
+                        None,
+                        CM_SYS,
+                        ptag,
+                    )
+                    for src in range(TPW)
+                ]
+
+            def peer_sum(got):
+                """bf16(sum over ranks 0..W-1 in order of the f32 of their bf16 pairs) -> (v0, v1)."""
+                v0, v1 = bf2_f32(got[0][0])
+                for src in range_constexpr(1, TPW):
+                    lo, hi = bf2_f32(got[src][0])
+                    v0 = v0 + lo
+                    v1 = v1 + hi
+                return bf_round(v0), bf_round(v1)
+
+            # ---- TP > 1: the vocab-sharded token embedding and PLE n-gram table (region X). SGLang looks a row up
+            # on the rank whose shard holds it (zeros elsewhere) and all-reduces: one nonzero term, so the sum is
+            # the row, bitwise. Here the owner rank pushes the row to row t of every rank's region X (its own too)
+            # and each rank polls its own copy: one hop, no sum.
+            def x_own():
+                return sym + peer_region("X")
+
+            def x_owner(gid, rows):
+                """(owner rank, row in its shard) of global row ``gid`` of a table sharded ``rows`` rows a rank."""
+                o = fx.Int64(fx.Uint64(gid) // fx.Uint64(rows))
+                o = (o > fx.Int64(TPW - 1)).select(fx.Int64(TPW - 1), o)
+                return o, gid - o * rows
+
+            def x_store(pair, words):
+                """Pairs ``pair``.. of region X of every rank := (w, tag) for w in ``words`` (1 or 2), one store."""
+                ptag = peer_tag(0)
+                vals = []
+                for w in words:
+                    vals += [w, ptag]
+                for dst in range_constexpr(TPW):
+                    bo.buffer_store(
+                        fx.Vector.from_elements(vals, fx.Int32),
+                        _rsrc(load_ptr64(peers, dst) + peer_region("X")),
+                        pair * 2,
+                        cache_modifier=CM_SYS,
+                    )
+
+            def xemb_push(t, tok):
+                """The whole CTA: token ``tok``'s embedding row -> row t of region X, if this rank owns it."""
+                own, loc = x_owner(fx.Int64(tok), ptr(GI, LY.G_VOCAB_ROWS))
+                if own == fx.Int64(rank):
+                    r_row = _rsrc(ptr(GI, LY.G_EMBED_W) + loc * (HIDDEN * 2))
+                    NQ2 = LY.X_EMB_PAIRS // 2
+                    for i0 in range_constexpr(0, NQ2, THREADS):
+                        q = tid + i0
+                        if q < NQ2:
+                            w = fx.Vector(
+                                bo.buffer_load(r_row, q * 2, vec_width=2, dtype=T.i32)
+                            )
+                            x_store(t * LY.X_ROW_PAIRS + 2 * q, [w[0], w[1]])
+
             def combine_rows(
-                layer, hc, src, rg, block_val, dst, dst_ssq, out_global=False
+                layer, hc, src, rg, block_val, dst, dst_ssq, out_global=False, *, peer
             ):
                 """dst[t, b*HIDDEN + 16 rg + r] = H + block_out[t, 16 rg + r] * gate[t, b], the combine gate
                 2 sigmoid(Hn[t] . Winj_b / HC) from the mix's per-slice partials (tid < 32 T); plus the per-(t, b)
-                sum-of-squares partial rg of the new stream. block_val(p, t) -> (v0, v1)."""
+                sum-of-squares partial rg of the new stream. block_val(p, t) -> (v0, v1).
+                TP > 1: block_val is this rank's partial, all-reduced through peer region ``peer`` (its W slices
+                lead the combine's poll batch)."""
                 NQ = 32 * NT
+                TPR = TPW > 1
+                if const_expr(TPR):
+                    peer_push(peer, layer, rg, block_val)
                 for i in range_constexpr((NQ + THREADS - 1) // THREADS):
                     q = tid + i * THREADS
                     if q < NQ:
@@ -1430,22 +1632,32 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                             (injp, (s_ * NT + t) * 4 + b, 1)
                             for s_ in range(mix_ks(src))
                         ]
-                        # one batched poll: residual word + combine-gate partials
+                        # one batched poll: [peer slices +] residual word + combine-gate partials
+                        psp = peer_specs(peer, layer, rg, t, p) if TPR else []
                         if const_expr(src[0] == "mb"):
                             got = poll(
-                                [(src[1], t * (HC_DIM // 2) + row // 2, 1)] + gspecs
+                                psp
+                                + [(src[1], t * (HC_DIM // 2) + row // 2, 1)]
+                                + gspecs
                             )
-                            hw = got[0][0]
-                            gp = got[1:]
+                            pgot, hw, gp = (
+                                got[: len(psp)],
+                                got[len(psp)][0],
+                                got[len(psp) + 1 :],
+                            )
                         else:
                             hw = h_words(src, t, [row // 2])[0]
-                            gp = poll(gspecs)
+                            got = poll(psp + gspecs)
+                            pgot, gp = got[: len(psp)], got[len(psp) :]
                         gsum = gp[0][0].bitcast(fx.Float32)
                         for s_ in range_constexpr(1, mix_ks(src)):
                             gsum = gsum + gp[s_][0].bitcast(fx.Float32)
                         gt = fx.Float32(2.0) * sigmoid(gsum * (1.0 / HC))
                         h0, h1 = bf2_f32(hw)
-                        v0, v1 = block_val(p, t)
+                        if const_expr(TPR):
+                            v0, v1 = peer_sum(pgot)
+                        else:
+                            v0, v1 = block_val(p, t)
                         o0 = bf_round(h0 + v0 * gt)
                         o1 = bf_round(h1 + v1 * gt)
                         put_bf(dst, t * (HC_DIM // 2) + row // 2, o0, o1)
@@ -1874,9 +2086,9 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                     lambda: stage_act8(mb(layer, "a.mixx")),
                     _rsrc(ptr(layer, LY.P_IP)),
                     _rsrc(ptr(layer, LY.P_IP_S)),
-                    LY.IP_RG_MAIN // G,
+                    GM.IP_RG_MAIN // G,
                     lambda i: bid + i * G,
-                    emit8_bf_rows(mb(layer, "ip"), LY.IP_ROWS // 2),
+                    emit8_bf_rows(mb(layer, "ip"), GM.IP_ROWS // 2),
                 )
 
             # ---- GDN: conv + recurrence over the T tokens
@@ -1892,7 +2104,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                 bc = fx.min(bid, C_TASKS - 1)
                 h = bc // CSPLIT
                 s = bc % CSPLIT
-                kh = h // (GDN_HV // (GDN_KEY_DIM // GDN_DK))
+                kh = h // (GM.HV // GM.HK)
                 RPT, KPT, ROWS = C_RPT, C_KPT, C_ROWS
                 j = tid // RPT
                 c = tid % RPT
@@ -1900,7 +2112,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                 msl = [_uniform(lds_ld(xi, RQ_MS + r_)) for r_ in range(R)]
                 sts = []
                 # bytes per mamba slot
-                SSB = LY.SSM_SLOT_BYTES // 2 if ssm_bf16 else LY.SSM_SLOT_BYTES
+                SSB = GM.SSM_SLOT_BYTES // 2 if ssm_bf16 else GM.SSM_SLOT_BYTES
                 for r_ in range_constexpr(R):
                     r_ssm = rsrc_if(
                         ptr(layer, LY.P_SSM_STATE) + fx.Int64(msl[r_]) * SSB,
@@ -1942,8 +2154,8 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                 ch = (tc < 128).select(
                     kh * GDN_DK + tc,
                     (tc < 256).select(
-                        GDN_KEY_DIM + kh * GDN_DK + (tc - 128),
-                        2 * GDN_KEY_DIM + h * GDN_DK + s * ROWS + (tc - 256),
+                        GM.KEY_DIM + kh * GDN_DK + (tc - 128),
+                        2 * GM.KEY_DIM + h * GDN_DK + s * ROWS + (tc - 256),
                     ),
                 )
                 cw = (
@@ -1955,7 +2167,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                 for r_ in range_constexpr(R):
                     r_cs = _rsrc(
                         ptr(layer, LY.P_CONV_STATE)
-                        + fx.Int64(msl[r_]) * LY.CONV_SLOT_BYTES
+                        + fx.Int64(msl[r_]) * GM.CONV_SLOT_BYTES
                     )
                     cst.append(
                         [
@@ -1970,12 +2182,12 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                         ]
                     )
                 # b/a rows of head h (row-major FP8) -> LDS C_BA [2][2560] FP8 (640 words per row) + their scales
-                r_ba = rsrc_if(ptr(layer, LY.P_BA), is_core, LY.BA_ROWS * HIDDEN)
+                r_ba = rsrc_if(ptr(layer, LY.P_BA), is_core, GM.BA_ROWS * HIDDEN)
                 NW_BA = HIDDEN // 4  # words per row
                 bav = []
                 for i in range_constexpr((2 * NW_BA + THREADS - 1) // THREADS):
                     q = fx.min(tid + i * THREADS, 2 * NW_BA - 1)
-                    hr = (q < NW_BA).select(h, GDN_HV + h)
+                    hr = (q < NW_BA).select(h, GM.HV + h)
                     # K bytes 4 w_ .. of row hr in SGLang's AITER-shuffled in_proj_ba (16 x 32-byte pieces)
                     w_ = q % NW_BA
                     wa = (
@@ -1995,7 +2207,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                 r_bas = _rsrc(ptr(layer, LY.P_BA_S))
                 sb = fx.Float32(bo.buffer_load(r_bas, h, vec_width=1, dtype=T.f32))
                 sa = fx.Float32(
-                    bo.buffer_load(r_bas, GDN_HV + h, vec_width=1, dtype=T.f32)
+                    bo.buffer_load(r_bas, GM.HV + h, vec_width=1, dtype=T.f32)
                 )
                 # q/k channels are shared by the 12 tasks of a k head: (h % 3 == 0, s == 0) writes their windows
                 own = (tid >= 256) | ((h % 3 == 0) & (s == 0))
@@ -2014,7 +2226,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                     if tid < NCH:
                         xw = poll(
                             [
-                                (ip, t * (LY.IP_ROWS // 2) + ch // 2, 1)
+                                (ip, t * (GM.IP_ROWS // 2) + ch // 2, 1)
                                 for t in range(NT)
                             ]
                         )
@@ -2047,15 +2259,15 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                                     )
                     if (tid >= NCH) & (tid < NCH + ROWS):
                         zr = (
-                            GDN_KEY_DIM * 2
-                            + GDN_VAL_DIM
+                            GM.KEY_DIM * 2
+                            + GM.VAL_DIM
                             + h * GDN_DK
                             + s * ROWS
                             + (tid - NCH)
                         )
                         zw = poll(
                             [
-                                (ip, t * (LY.IP_ROWS // 2) + zr // 2, 1)
+                                (ip, t * (GM.IP_ROWS // 2) + zr // 2, 1)
                                 for t in range(NT)
                             ]
                         )
@@ -2199,7 +2411,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                             st4 = fx.Vector.from_elements(
                                 sv[4 * q : 4 * q + 4], fx.Float32
                             )
-                            off = r_ * issm_row + j_ * LY.SSM_STEP_WORDS + srow + 4 * q
+                            off = r_ * issm_row + j_ * GM.SSM_STEP_WORDS + srow + 4 * q
                             if const_expr(ssm_bf16):
                                 bo.buffer_store(
                                     st4.to(fx.BFloat16).bitcast(fx.Int32),
@@ -2286,7 +2498,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                                 if (lane < ROWS) & (lane % 2 == 0):
                                     put_bf(
                                         mb(layer, "og"),
-                                        t * (GDN_VAL_DIM // 2)
+                                        t * (GM.VAL_DIM // 2)
                                         + (h * GDN_DK + s * ROWS + lane) // 2,
                                         og,
                                         nb_,
@@ -2356,7 +2568,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                                 if (lane < ROWS) & (lane % 2 == 0):
                                     put_bf(
                                         mb(layer, "og"),
-                                        t * (GDN_VAL_DIM // 2)
+                                        t * (GM.VAL_DIM // 2)
                                         + (h * GDN_DK + s * ROWS + lane) // 2,
                                         og,
                                         nb_,
@@ -2371,15 +2583,16 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                 merged attention output) is quantized per row with the scale from the producers' max |og| partials;
                 output = acc x weight row scale x activation scale. GDN under NORM_IN_OP: og arrives un-normalized and is
                 quantized with the per (row, head) factor OPINV = rstd x 448 / amax(normalized row)."""
-                optask = placed(LY.op_base(kind, NT, 1))
+                optask = placed(LY.op_base(kind, NT, TPW))
                 is_op = optask < LY.OUT_RG
                 rg = fx.min(optask, LY.OUT_RG - 1)
-                r_w = rsrc_if(ptr(layer, LY.P_OUT), is_op, HIDDEN * GDN_VAL_DIM)
+                r_w = rsrc_if(ptr(layer, LY.P_OUT), is_op, HIDDEN * GM.VAL_DIM)
                 r_ws = _rsrc(ptr(layer, LY.P_OUT_S))
-                NKC = GDN_VAL_DIM // 128  # 48 chunks of 128 K
+                NKC = GM.VAL_DIM // 128  # 48 chunks of 128 K (TP 2: 24)
                 NKH = NKC // OP_KS  # chunks per staged K part
                 CPW = NKH // WAVES
-                KP = GDN_VAL_DIM // OP_KS
+                assert CPW * WAVES == NKH
+                KP = GM.VAL_DIM // OP_KS
 
                 def part_units(hh):
                     part = []
@@ -2398,7 +2611,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                                 else bcol8(ACT, S_OG, (kc - hh * NKH) * 32),
                                 q=QB,
                                 # GDN with the norm in out_proj: the factor of the (row, head) chunk
-                                qinv=(lambda ct, kc=kc: OPINV + tcol(ct) * GDN_HV + kc)
+                                qinv=(lambda ct, kc=kc: OPINV + tcol(ct) * GM.HV + kc)
                                 if QB and kind == "gdn" and NORM_IN_OP
                                 else None,
                             )
@@ -2406,7 +2619,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                     return part
 
                 gdn_inv = (
-                    (lambda row, e: OPINV + row * GDN_HV + e // 128)
+                    (lambda row, e: OPINV + row * GM.HV + e // 128)
                     if kind == "gdn" and NORM_IN_OP
                     else None
                 )
@@ -2440,7 +2653,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                             lds_st(
                                 xs,
                                 OPINV
-                                + (idx // C_TASKS) * GDN_HV
+                                + (idx // C_TASKS) * GM.HV
                                 + (idx % C_TASKS) // CSPLIT,
                                 rs,
                             )
@@ -2461,13 +2674,13 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                         lds_st(xs, ASC + tid, am * (1.0 / 448.0))
                         lds_st(xs, AINV + tid, fx.Float32(1.0) / (am * (1.0 / 448.0)))
                     gpu.barrier()
-                    for q0 in range_constexpr(0, NT * GDN_HV, THREADS):
+                    for q0 in range_constexpr(0, NT * GM.HV, THREADS):
                         q = tid + q0
-                        if q < NT * GDN_HV:
+                        if q < NT * GM.HV:
                             lds_st(
                                 xs,
                                 OPINV + q,
-                                lds_ld(xs, OPINV + q) * lds_ld(xs, AINV + q // GDN_HV),
+                                lds_ld(xs, OPINV + q) * lds_ld(xs, AINV + q // GM.HV),
                             )
                     gpu.barrier()
 
@@ -2491,7 +2704,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                             ACT,
                             S_OG,
                             batch=OG_BATCH,
-                            row_elems=GDN_VAL_DIM,
+                            row_elems=GM.VAL_DIM,
                         )
                     og_amax = mb(layer, "og_amax")
                     if const_expr(kind == "gdn"):
@@ -2549,10 +2762,10 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                     else:
                         if tid < NT:  # merge tasks published max |og| per (row, head)
                             got = poll(
-                                [(og_amax, tid * 24 + h_, 1) for h_ in range(24)]
+                                [(og_amax, tid * GM.HQ + h_, 1) for h_ in range(GM.HQ)]
                             )
                             am = got[0][0].bitcast(fx.Float32)
-                            for h_ in range_constexpr(1, 24):
+                            for h_ in range_constexpr(1, GM.HQ):
                                 am = fx.max(am, got[h_][0].bitcast(fx.Float32))
                             am = fx.max(am, fx.Float32(1e-12))
                             lds_st(xs, ASC + tid, am * (1.0 / 448.0))
@@ -2567,7 +2780,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                             KP,
                             ACT,
                             S_OG,
-                            row_elems=GDN_VAL_DIM,
+                            row_elems=GM.VAL_DIM,
                             amax_known=True,
                             batch=OG_BATCH,
                             inv_of=gdn_inv,
@@ -2589,7 +2802,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                                 ACT,
                                 S_OG,
                                 batch=OG_BATCH,
-                                row_elems=GDN_VAL_DIM,
+                                row_elems=GM.VAL_DIM,
                                 elem0=hh * KP,
                             )
                         else:
@@ -2598,7 +2811,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                                 KP,
                                 ACT,
                                 S_OG,
-                                row_elems=GDN_VAL_DIM,
+                                row_elems=GM.VAL_DIM,
                                 elem0=hh * KP,
                                 amax_known=True,
                                 batch=OG_BATCH,
@@ -2631,6 +2844,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                         ),
                         mb(layer, "h1"),
                         mb(layer, "h1ssq"),
+                        peer="A",
                     )
                     gpu.barrier()
 
@@ -2871,7 +3085,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                 mid = mb(layer, "mid")
                 gupart = mb(layer, "gupart") if KPG == 2 else None
                 ns = n_slots()
-                TPS = LY.GU_PAIRS  # tasks per slot
+                TPS = GM.GU_PAIRS  # tasks per slot
                 ntask = ns * TPS
                 gw = cta * WAVES + wave
                 NWV = NCTA * WAVES
@@ -2882,15 +3096,15 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                     sl = task // TPS
                     tile = task % TPS
                     e = _uniform(lds_ld(xi, SLOT_E + sl))
-                    r_g = _rsrc(gu + fx.Int64(e) * LY.GU_BYTES)
-                    r_s = _rsrc(gus + fx.Int64(e) * LY.GU_SBYTES)
+                    r_g = _rsrc(gu + fx.Int64(e) * GM.GU_BYTES)
+                    r_s = _rsrc(gus + fx.Int64(e) * GM.GU_SBYTES)
                     KTP = (HIDDEN // 128) // KPG  # 128-K chunks of this CTA's K range
                     # units [0, KTP): gate tile `tile`; [KTP, 2 KTP): up tile `tile + 48` (w13 rows 768 + 16 tile ..)
                     accg, accu = wave_mma(
                         lambda u: unit_mxfp4a(
                             r_g,
                             r_s,
-                            tile + (0 if u < KTP else LY.UP_TILE0),
+                            tile + (0 if u < KTP else GM.UP_TILE0),
                             kh * KTP + u % KTP,
                             HIDDEN,
                             bcolq(GU_ACT, S_GU, (u % KTP) * 64),
@@ -2913,16 +3127,14 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                                 g = accg[ct * 4 + i]
                                 hv.append(g * sigmoid(g) * accu[ct * 4 + i])
                             if ok:
-                                base = (
-                                    (tc * NPAIR + rk) * MOE_INTER + tile * 16 + rows
-                                ) // 2
+                                base = ((tc * NPAIR + rk) * MI + tile * 16 + rows) // 2
                                 put_bf(mid, base, hv[0], hv[1])
                                 put_bf(mid, base + 1, hv[2], hv[3])
                         else:
                             # K half 0 publishes its f32 gate (pairs [0, 640)) / up (pairs [640, 1280)) partials; the
                             # sibling CTA's wave (half 1, same task at the same loop step) adds them
                             pidx = (
-                                (tc * NPAIR + fx.max(rk, fx.Int32(0))) * (2 * MOE_INTER)
+                                (tc * NPAIR + fx.max(rk, fx.Int32(0))) * (2 * MI)
                                 + tile * 16
                                 + rows
                             )
@@ -2931,14 +3143,14 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                                     put4(gupart, pidx, accg[ct * 4 : ct * 4 + 4])
                                     put4(
                                         gupart,
-                                        pidx + MOE_INTER,
+                                        pidx + MI,
                                         accu[ct * 4 : ct * 4 + 4],
                                     )
                             else:
                                 got_h0 = poll(
                                     [(gupart, pidx + 2 * hf, 2, ok) for hf in range(2)]
                                     + [
-                                        (gupart, pidx + MOE_INTER + 2 * hf, 2, ok)
+                                        (gupart, pidx + MI + 2 * hf, 2, ok)
                                         for hf in range(2)
                                     ]
                                 )
@@ -2953,7 +3165,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                                     hv_h.append(g_h * sigmoid(g_h) * u_h)
                                 if ok:
                                     base_h = (
-                                        (tc * NPAIR + rk) * MOE_INTER + tile * 16 + rows
+                                        (tc * NPAIR + rk) * MI + tile * 16 + rows
                                     ) // 2
                                     put_bf(mid, base_h, hv_h[0], hv_h[1])
                                     put_bf(mid, base_h + 1, hv_h[2], hv_h[3])
@@ -2965,7 +3177,9 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                 (routed pairs; zero for unrouted rows) once and loops over its output row groups; partials
                 dpart[g][t][2560]; then CTA rg < 160 sums the groups, applies the combine and publishes h2 (+ sum-of-squares
                 partials)."""
-                KT = MOE_INTER // 128  # 128-K MXFP4 chunks per slot
+                # 128-K MXFP4 chunks per slot: KT_FULL whole + the tail chunk (TP 2: K 256 .. 319, lane groups
+                # 0, 1 of the chunk's MFMA K layout; groups 2, 3 load no weights and read zero mid)
+                KT = KT_FULL + (1 if DN_TAIL else 0)
                 NU = SG * KT
                 dn = ptr(layer, LY.P_DN)
                 dns = ptr(layer, LY.P_DN_S)
@@ -3023,7 +3237,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                 npr = _uniform(lds_ld(xi, NSV + 1))
                 if live_g:
                     # stage the routed rows' mid of the group's slots: LDS [S][SG * 640] (zero elsewhere)
-                    NQP = MOE_INTER // 4  # 16-byte output quads per pair
+                    NQP = MI // 4  # 16-byte output quads per pair
                     IB = 4  # items per thread per poll round
                     nit = npr * NQP
                     nround = (nit + THREADS * IB - 1) // (THREADS * IB)
@@ -3044,7 +3258,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                             [
                                 (
                                     mid,
-                                    ((t * NPAIR + rk) * MOE_INTER + 4 * kq) // 2,
+                                    ((t * NPAIR + rk) * MI + 4 * kq) // 2,
                                     2,
                                     ok,
                                 )
@@ -3054,7 +3268,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                         for n_ in range_constexpr(len(items)):
                             ok, t, sj, kq, rk = items[n_]
                             if ok:
-                                o = MID + t * S_MID + sj * (MOE_INTER // 2) + kq * 2
+                                o = MID + t * S_MID + sj * (MI // 2) + kq * 2
                                 lds_st(xi, o, hw[n_][0])
                                 lds_st(xi, o + 1, hw[n_][1])
                         _ = yield [fx.Int32(0)]
@@ -3073,9 +3287,9 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                     okl = sl < ns
                     rds.append(
                         (
-                            rsrc_if(dn + fx.Int64(e) * LY.DN_BYTES, okl, LY.DN_BYTES),
+                            rsrc_if(dn + fx.Int64(e) * GM.DN_BYTES, okl, GM.DN_BYTES),
                             rsrc_if(
-                                dns + fx.Int64(e) * LY.DN_SBYTES, okl, LY.DN_SBYTES
+                                dns + fx.Int64(e) * GM.DN_SBYTES, okl, GM.DN_SBYTES
                             ),
                         )
                     )
@@ -3083,15 +3297,30 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                 def dn_unit(u, rg, sdws):
                     sj, kt = u // KT, u % KT
                     coef = lambda ct, sj=sj: lds_ld(xs, SWG + sj * NT + tcol(ct))
+                    bw = bcolq(MID, S_MID, sj * (MI // 2) + kt * 64)
+                    kmask = None
+                    if const_expr(kt == KT_FULL):
+                        # the tail chunk: lane group j holds K 32 j .. 32 j + 31; past the real K its B operand is the
+                        # row's zero pad (never mid past I: the next slot's values could be inf, inf * 0 = NaN)
+                        kmask = (lane // 16) < DN_TAIL // 32
+                        bw = lambda ct, sj=sj, kt=kt: (
+                            MID
+                            + tcol(ct) * S_MID
+                            + kmask.select(
+                                sj * (MI // 2) + kt * 64 + (lane // 16) * 16,
+                                fx.Int32(SG * (MI // 2) + 4),
+                            )
+                        )
                     return unit_mxfp4a(
                         rds[sj][0],
                         rds[sj][1],
                         rg,
                         kt,
-                        LY.MOE_INTER_PAD,  # w2 rows: padded K
-                        bcolq(MID, S_MID, sj * (MOE_INTER // 2) + kt * 64),
+                        GM.MOE_INTER_PAD,  # w2 rows: padded K
+                        bw,
                         coef=coef,
                         sdw=sdws[sj][kt // 2],
+                        kmask=kmask,
                     )
 
                 for ir, _c in range(fx.Int32(0), nrg, 1, init=[fx.Int32(0)]):
@@ -3101,7 +3330,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                     # block is 256 B per 32 rows x 8 groups, of which one unit uses 64 B
                     sdws = [
                         [
-                            mxfp4a_sdw(rds[sj][1], rg, d, LY.MOE_INTER_PAD)
+                            mxfp4a_sdw(rds[sj][1], rg, d, GM.MOE_INTER_PAD)
                             for d in range((KT + 1) // 2)
                         ]
                         for sj in range(SG)
@@ -3170,11 +3399,17 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                         mb(layer, "h2"),
                         mb(layer, "h2ssq"),
                         out_global,
+                        peer="F",
                     )
                     gpu.barrier()
 
             # ---- QSA (sparse full attention)
             GI = n_layers  # global pointer-table row
+            # attention of the rank's heads: KVA kv heads of HPK q heads (TP 1: 2 x 12, TP 2: 1 x 12)
+            HQ_A, KVA = GM.HQ, GM.KV
+            HPK = HQ_A // KVA
+            NQI = HQ_A * 128 // THREADS  # q words a thread
+            assert HPK == 12 and NQI * THREADS == HQ_A * 128 and KVA in (1, 2)
 
             def rtt_at(rtt_row, tok):
                 return fx.Int32(bo.buffer_load(rtt_row, tok, vec_width=1, dtype=T.i32))
@@ -3237,7 +3472,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
 
             def qp_elems(qp, specs):
                 """[(t, e)] -> elements e of token t of the fused projection mailbox (one batched poll)."""
-                ws = poll([(qp, t * (LY.QP_ROWS // 2) + e // 2, 1) for t, e in specs])
+                ws = poll([(qp, t * (GM.QP_ROWS // 2) + e // 2, 1) for t, e in specs])
                 out = []
                 for i in range_constexpr(len(specs)):
                     lo, hi = bf2_f32(ws[i][0])
@@ -3249,7 +3484,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                 index-chain hoist (QH) "r0" (tile (bid + k0) % QP_RG: KV and index tiles in round 0) then, after the
                 chain, "r123" (tile 256 + m of the CTAs [0, sbase), m = bid + i sbase)."""
                 qsplit = (
-                    LY.QP_RG_QKV,
+                    GM.QP_RG_QKV,
                     ptr(layer, LY.P_IP),
                     ptr(layer, LY.P_IP_S),
                     ptr(layer, LY.P_IP2),
@@ -3261,13 +3496,13 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                         None,
                         None,
                         1,
-                        lambda i: (bid + QH.k0) % LY.QP_RG,
-                        emit8_bf_rows(mb(layer, "qp"), LY.QP_ROWS // 2),
+                        lambda i: (bid + QH.k0) % GM.QP_RG,
+                        emit8_bf_rows(mb(layer, "qp"), GM.QP_ROWS // 2),
                         split=qsplit,
                     )
                     return
                 if const_expr(part == "r123"):
-                    EXTRA = LY.QP_RG - G
+                    EXTRA = GM.QP_RG - G
                     if bid < QH.sbase:
                         act_gemm8(
                             lambda: stage_act8(mb(layer, "a.mixx")),
@@ -3276,9 +3511,9 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                             QH.nti,
                             lambda i: (
                                 (G + fx.min(bid + i * QH.sbase, EXTRA - 1) + QH.k0)
-                                % LY.QP_RG
+                                % GM.QP_RG
                             ),
-                            emit8_bf_rows(mb(layer, "qp"), LY.QP_ROWS // 2),
+                            emit8_bf_rows(mb(layer, "qp"), GM.QP_ROWS // 2),
                             split=qsplit,
                             live=None
                             if EXTRA % QH.sbase == 0
@@ -3296,12 +3531,12 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                     lambda: stage_act8(mb(layer, "a.mixx")),
                     None,
                     None,
-                    (LY.QP_RG + G - 1) // G,
-                    lambda i: fx.min(bid + i * G, LY.QP_RG - 1),
+                    (GM.QP_RG + G - 1) // G,
+                    lambda i: fx.min(bid + i * G, GM.QP_RG - 1),
                     emit8_bf_rows(
                         mb(layer, "qp"),
-                        LY.QP_ROWS // 2,
-                        valid=lambda i: bid + i * G < LY.QP_RG,
+                        GM.QP_ROWS // 2,
+                        valid=lambda i: bid + i * G < GM.QP_RG,
                     ),
                     split=qsplit,
                 )
@@ -3424,9 +3659,9 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                 index q / keys (plain order)."""
                 qp = mb(layer, "qp")
                 r_cos = _rsrc(ptr(GI, LY.G_COS))
-                ptask = placed(LY.PREP_BASE)
+                ptask = placed(GM.PREP_BASE)
                 if const_expr(part in ("all", "qk")):
-                    if ptask < LY.PREP_Q_TASKS:
+                    if ptask < GM.PREP_Q_TASKS:
                         h = ptask
                         heads_norm_rope(
                             qp,
@@ -3445,12 +3680,12 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                                 t = q // 128
                                 put(
                                     mb(layer, "q"),
-                                    t * (24 * 128) + h * 128 + q % 128,
+                                    t * (GM.HQ * 128) + h * 128 + q % 128,
                                     lds_ld(xi, PREP_OFF + q),
                                 )
                         gpu.barrier()
-                    if (ptask >= LY.PREP_K_CTA) & (ptask < LY.PREP_K_CTA + 2):
-                        kvh = ptask - LY.PREP_K_CTA
+                    if (ptask >= GM.PREP_K_CTA) & (ptask < GM.PREP_K_CTA + GM.KV):
+                        kvh = ptask - GM.PREP_K_CTA
                         kvnew = mb(layer, "kvnew")
                         r_loc = _rsrc(ptr(GI, LY.G_LOC))
                         NW = NT * 128
@@ -3471,7 +3706,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                         # v shares the k poll round
                         vall = heads_norm_rope(
                             qp,
-                            lambda row: (row, LY.QP_K_OFF + kvh * 256),
+                            lambda row: (row, GM.QP_K_OFF + kvh * 256),
                             256,
                             ptr(layer, LY.P_KNORM),
                             r_cos,
@@ -3481,7 +3716,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                             extra=[
                                 (
                                     qc // 128,
-                                    LY.QP_V_OFF + kvh * 256 + 2 * (qc % 128) + d_,
+                                    GM.QP_V_OFF + kvh * 256 + 2 * (qc % 128) + d_,
                                 )
                                 for qc in qcs
                                 for d_ in range(2)
@@ -3496,19 +3731,23 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                             loc = locs[i]
                             r_k = _rsrc(
                                 ptr(layer, LY.P_KBUF)
-                                + fx.Int64(loc) * 1024
+                                + fx.Int64(loc) * (GM.KV * 512)
                                 + fx.Int64(kvh * 512)
                             )
                             r_v = _rsrc(
                                 ptr(layer, LY.P_VBUF)
-                                + fx.Int64(loc) * 1024
+                                + fx.Int64(loc) * (GM.KV * 512)
                                 + fx.Int64(kvh * 512)
                             )
                             if q < NW:
                                 kw = lds_ld(xi, PREP_OFF + q)
                                 vw = bf16_pair(v[0], v[1]).bitcast(fx.Int32)
-                                put(kvnew, t * 512 + kvh * 128 + e, kw)
-                                put(kvnew, t * 512 + 256 + kvh * 128 + e, vw)
+                                put(kvnew, t * (GM.KV * 256) + kvh * 128 + e, kw)
+                                put(
+                                    kvnew,
+                                    t * (GM.KV * 256) + GM.KV * 128 + kvh * 128 + e,
+                                    vw,
+                                )
                                 bo.buffer_store(kw, r_k, e)
                                 bo.buffer_store(vw, r_v, e)
                         gpu.barrier()
@@ -3517,7 +3756,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                     # compressed-key stores (the scores CTAs computed qi and the batch's compressed keys themselves)
                     WR = part == "writes"
                     assert not WR or QH is not None
-                    itask = placed(QH.sbase) if WR else ptask - LY.PREP_IDX_CTA0
+                    itask = placed(QH.sbase) if WR else ptask - GM.PREP_IDX_CTA0
                     if (itask >= 0) & (itask < R):
                         r = itask
                         tok0 = r * L
@@ -3579,7 +3818,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                         NIK = (NK + THREADS - 1) // THREADS
                         qks = [fx.min(tid + i * THREADS, NK - 1) for i in range(NIK)]
                         kspecs = [
-                            (tok0 + q // 128, LY.QP_IDX_OFF + 512 + q % 128)
+                            (tok0 + q // 128, GM.QP_IDX_OFF + 512 + q % 128)
                             for q in qks
                         ]
                         if const_expr(WR):
@@ -3602,7 +3841,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                                 qp,
                                 lambda row: (
                                     tok0 + row // 4,
-                                    LY.QP_IDX_OFF + (row % 4) * 128,
+                                    GM.QP_IDX_OFF + (row % 4) * 128,
                                 ),
                                 128,
                                 ptr(layer, LY.P_IQNORM),
@@ -3760,13 +3999,13 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                         tb = fx.min(
                             fx.max(ps + m_ - pos0, fx.Int32(0)), fx.Int32(L - 1)
                         )
-                        kspecs.append((tok0 + tb, LY.QP_IDX_OFF + 512 + e))
+                        kspecs.append((tok0 + tb, GM.QP_IDX_OFF + 512 + e))
                     grp.append((r, k, valid, rmem, cs, srcb))
                 # index q rows of every batch row (prep's heads_norm_rope, rows (t, head)), the members' index k
                 # share the poll round
                 kv = heads_norm_rope(
                     qp,
-                    lambda row: (row // 4, LY.QP_IDX_OFF + (row % 4) * 128),
+                    lambda row: (row // 4, GM.QP_IDX_OFF + (row % 4) * 128),
                     128,
                     ptr(layer, LY.P_IQNORM),
                     r_cos,
@@ -3863,7 +4102,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                 The first item's req_to_token / compressed-key loads are issued before the qi poll, and its in-batch
                 keys (cnew) share the qi poll round."""
                 ntile = _uniform(lds_ld(xi, SC_PFX + R))
-                stask = placed(LY.SCORES_BASE if QH is None else QH.sbase)
+                stask = placed(GM.SCORES_BASE if QH is None else QH.sbase)
                 if stask * WAVES < ntile:
                     qi = mb(layer, "qi")
                     gw = stask * WAVES + wave
@@ -4187,7 +4426,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                         mb(layer, "ilog") + fx.Int64(t) * (LY.MAX_BLOCKS * 8),
                         mb(layer, "qi")
                         if not QI_INLINE
-                        else mb(layer, "qp") + fx.Int64(LY.QP_IDX_OFF // 2 * 8),
+                        else mb(layer, "qp") + fx.Int64(GM.QP_IDX_OFF // 2 * 8),
                     )
                     got = poll([(ilog, fx.min(i, last), 1) for i in item_idx], ITEMS)
                     item_keys = [okey(got[jj][0]) for jj in range(ITEMS)]
@@ -4268,7 +4507,8 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
 
             def attn_task(layer, t, c, task, is_blk):
                 """Split flash-decode on MFMA: task (token t, chunk c of 64 selected tokens) -> partial (o, m, l) of all
-                24 heads in part slot ``task``; waves [4 kvh, 4 kvh + 4) serve kv head kvh. Batch tokens of the row's
+                rank's q heads (TP 1: 24) in part slot ``task``; waves [4 kvh, 4 kvh + 4) serve kv head kvh (TP 2: one
+                kv head, waves 4 .. 7 idle in the MFMA phases). Batch tokens of the row's
                 request (pos >= pos0 of the request) read K/V from kvnew. ``is_blk`` (trace time): a chunk of 16
                 selected blocks; else the tail chunk (the <= 3 tokens of the incomplete last block, c = 32)."""
                 r = t // L
@@ -4283,22 +4523,24 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                 # the select's count, computed here (sel_count), so q and this thread's (block, loc) share one poll
                 # round
                 nsel = sel_count(seq // 4)
-                qspec = [(qmb, t * (24 * 128) + tid + i * THREADS, 1) for i in range(6)]
+                qspec = [
+                    (qmb, t * (HQ_A * 128) + tid + i * THREADS, 1) for i in range(NQI)
+                ]
                 if const_expr(is_blk):
                     si = c * 16 + j // 4
                     got = poll(qspec + [(sel, fx.min(si, 511) * 2, 2, si < nsel)])
                 else:
                     # the tail chunk does not read the selection: q only
                     got = poll(qspec)
-                for i in range_constexpr(6):
+                for i in range_constexpr(NQI):
                     pq = tid + i * THREADS
                     hd = pq // 128
                     lds_st(
                         xi,
-                        ATT_Q_OFF + ((hd // 12) * 16 + hd % 12) * ATT_KS + pq % 128,
+                        ATT_Q_OFF + ((hd // HPK) * 16 + hd % HPK) * ATT_KS + pq % 128,
                         got[i][0],
                     )
-                for i in range_constexpr(2):
+                for i in range_constexpr(KVA):
                     z = tid + i * THREADS
                     lds_st(
                         xi,
@@ -4308,9 +4550,9 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                         fx.Int32(0),
                     )
                 if const_expr(is_blk):
-                    tok = got[6][0] * 4 + j % 4
+                    tok = got[NQI][0] * 4 + j % 4
                     valid = si < nsel
-                    locv = got[6][1] + j % 4
+                    locv = got[NQI][1] + j % 4
                 else:
                     # the incomplete last block: tokens [(seq // 4) * 4, seq)
                     tok = (seq // 4) * 4 + j
@@ -4319,8 +4561,8 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                 tokc = fx.min(fx.max(tok, fx.Int32(0)), seq - 1)
                 # thread ch holds the 16 B chunks ch + 8 q (dims 8 (ch + 8 q) .. + 8) of its K/V rows; 64-bit
                 # addresses: the KV pools may exceed 4 GB
-                rowk = ptr(layer, LY.P_KBUF) + fx.Int64(locv) * 1024
-                rowv = ptr(layer, LY.P_VBUF) + fx.Int64(locv) * 1024
+                rowk = ptr(layer, LY.P_KBUF) + fx.Int64(locv) * (KVA * 512)
+                rowv = ptr(layer, LY.P_VBUF) + fx.Int64(locv) * (KVA * 512)
                 kw = [
                     [
                         fx.Vector(
@@ -4328,7 +4570,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                         )
                         for q in range(4)
                     ]
-                    for kvh in range(2)
+                    for kvh in range(KVA)
                 ]
                 vw = [
                     [
@@ -4337,17 +4579,20 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                         )
                         for q in range(4)
                     ]
-                    for kvh in range(2)
+                    for kvh in range(KVA)
                 ]
                 if valid & (tokc >= pos0):
                     kvnew = mb(layer, "kvnew")
                     tb = r * L + tokc - pos0
-                    for kvh in range_constexpr(2):
+                    for kvh in range_constexpr(KVA):
                         kn = poll(
                             [
                                 (
                                     kvnew,
-                                    tb * 512 + kvh * 128 + (ch + 8 * q) * 4 + 2 * hf,
+                                    tb * (KVA * 256)
+                                    + kvh * 128
+                                    + (ch + 8 * q) * 4
+                                    + 2 * hf,
                                     2,
                                 )
                                 for q in range(4)
@@ -4358,8 +4603,8 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                             [
                                 (
                                     kvnew,
-                                    tb * 512
-                                    + 256
+                                    tb * (KVA * 256)
+                                    + KVA * 128
                                     + kvh * 128
                                     + (ch + 8 * q) * 4
                                     + 2 * hf,
@@ -4377,7 +4622,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                             fx.Vector.from_elements(vn[2 * q] + vn[2 * q + 1], fx.Int32)
                             for q in range(4)
                         ]
-                for kvh in range_constexpr(2):
+                for kvh in range_constexpr(KVA):
                     for q in range_constexpr(4):
                         for e in range_constexpr(4):
                             lds_st(
@@ -4396,42 +4641,50 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                         valid.select(fx.Int32(1), fx.Int32(0)),
                     )
                 gpu.barrier()
+
                 # ---- S = Q K^T (MFMA): wave -> (kv head, 16-token tile), full 256 dims
+                def sphase():
+                    cacc = fx.Vector.filled(4, 0.0, fx.Float32)
+                    for ks in range_constexpr(8):
+                        dw = ks * 16 + (lane // 16) * 4
+                        a = fx.ptr_load(
+                            xs + (ATT_Q_OFF + (kvw * 16 + lane % 16) * ATT_KS + dw),
+                            result_type=v4f,
+                        ).bitcast(fx.BFloat16)
+                        bk = fx.ptr_load(
+                            xs
+                            + (
+                                ATT_OFF
+                                + kvw * ATT_KV_WORDS
+                                + (nt_ * 16 + lane % 16) * ATT_KS
+                                + dw
+                            ),
+                            result_type=v4f,
+                        ).bitcast(fx.BFloat16)
+                        cacc = fx.Vector(
+                            rocdl.mfma_f32_16x16x32_bf16(T.vec(4, T.f32), [a, bk, cacc])
+                        )
+                    for i in range_constexpr(4):
+                        lds_st(
+                            xs,
+                            ATT_S_OFF
+                            + kvw * 1024
+                            + (4 * (lane // 16) + i) * 64
+                            + nt_ * 16
+                            + lane % 16,
+                            cacc[i],
+                        )
+
                 kvw = wave // 4
                 nt_ = wave % 4
-                cacc = fx.Vector.filled(4, 0.0, fx.Float32)
-                for ks in range_constexpr(8):
-                    dw = ks * 16 + (lane // 16) * 4
-                    a = fx.ptr_load(
-                        xs + (ATT_Q_OFF + (kvw * 16 + lane % 16) * ATT_KS + dw),
-                        result_type=v4f,
-                    ).bitcast(fx.BFloat16)
-                    bk = fx.ptr_load(
-                        xs
-                        + (
-                            ATT_OFF
-                            + kvw * ATT_KV_WORDS
-                            + (nt_ * 16 + lane % 16) * ATT_KS
-                            + dw
-                        ),
-                        result_type=v4f,
-                    ).bitcast(fx.BFloat16)
-                    cacc = fx.Vector(
-                        rocdl.mfma_f32_16x16x32_bf16(T.vec(4, T.f32), [a, bk, cacc])
-                    )
-                for i in range_constexpr(4):
-                    lds_st(
-                        xs,
-                        ATT_S_OFF
-                        + kvw * 1024
-                        + (4 * (lane // 16) + i) * 64
-                        + nt_ * 16
-                        + lane % 16,
-                        cacc[i],
-                    )
+                if const_expr(KVA == 2):
+                    sphase()
+                else:
+                    if wave < 4:
+                        sphase()
                 gpu.barrier()
                 # ---- V^T into the K regions (K is dead), softmax of the 2 x 16 (padded) head rows -> P (bf16)
-                for kvh in range_constexpr(2):
+                for kvh in range_constexpr(KVA):
                     for q in range_constexpr(4):
                         vv = vw[kvh][q].bitcast(fx.BFloat16)
                         for e in range_constexpr(8):
@@ -4445,11 +4698,11 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                                 ),
                             )
                 okv = lds_ld(xi, ATT_M_OFF + 64 + lane) != 0
-                for r in range_constexpr(4):
+                for r in range_constexpr(2 * KVA):
                     row = wave + 8 * r  # (kvh, head) row: kvh = row // 16
                     hl = row % 16
                     sv = lds_ld(xs, ATT_S_OFF + row * 64 + lane) * (1.0 / 16.0)
-                    live = okv & (hl < 12)
+                    live = okv & (hl < HPK)
                     sv = live.select(sv, fx.Float32(NEG_INF))
                     mx = sv
                     for off in (32, 16, 8, 4, 2, 1):
@@ -4460,48 +4713,61 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                         pv.to(fx.BFloat16),
                         xb + (ATT_P_OFF * 2 + row * ATT_VS + lane),
                     )
-                    if (lane == 0) & (hl < 12):
-                        hh = (row // 16) * 12 + hl
+                    if (lane == 0) & (hl < HPK):
+                        hh = (row // 16) * HPK + hl
                         lds_st(xs, ATT_M_OFF + hh, mx)
-                        lds_st(xs, ATT_M_OFF + 24 + hh, sm)
+                        lds_st(xs, ATT_M_OFF + HQ_A + hh, sm)
                 gpu.barrier()
                 # ---- O = P V (MFMA): wave -> (kv head, 64 dims)
                 part = mb(layer, "part")
-                pbase = task * LY.PART_STRIDE
-                for t2 in range_constexpr(4):
-                    n0 = nt_ * 64 + t2 * 16
-                    oacc = fx.Vector.filled(4, 0.0, fx.Float32)
-                    for ks in range_constexpr(2):
-                        ke = ks * 32 + (lane // 16) * 8
-                        a = fx.ptr_load(
-                            xs
-                            + (ATT_P_OFF + ((kvw * 16 + lane % 16) * ATT_VS + ke) // 2),
-                            result_type=v4f,
-                        ).bitcast(fx.BFloat16)
-                        bv = fx.ptr_load(
-                            xs
-                            + (
-                                ATT_OFF
-                                + kvw * ATT_KV_WORDS
-                                + ((n0 + lane % 16) * ATT_VS + ke) // 2
-                            ),
-                            result_type=v4f,
-                        ).bitcast(fx.BFloat16)
-                        oacc = fx.Vector(
-                            rocdl.mfma_f32_16x16x32_bf16(T.vec(4, T.f32), [a, bv, oacc])
-                        )
-                    if lane < 48:  # rows (heads) 4 (lane // 16) + i < 12
-                        for i in range_constexpr(4):
-                            put(
-                                part,
-                                pbase
-                                + (kvw * 12 + 4 * (lane // 16) + i) * 256
-                                + n0
-                                + lane % 16,
-                                oacc[i],
+                pbase = task * GM.PART_STRIDE
+
+                def pvphase():
+                    for t2 in range_constexpr(4):
+                        n0 = nt_ * 64 + t2 * 16
+                        oacc = fx.Vector.filled(4, 0.0, fx.Float32)
+                        for ks in range_constexpr(2):
+                            ke = ks * 32 + (lane // 16) * 8
+                            a = fx.ptr_load(
+                                xs
+                                + (
+                                    ATT_P_OFF
+                                    + ((kvw * 16 + lane % 16) * ATT_VS + ke) // 2
+                                ),
+                                result_type=v4f,
+                            ).bitcast(fx.BFloat16)
+                            bv = fx.ptr_load(
+                                xs
+                                + (
+                                    ATT_OFF
+                                    + kvw * ATT_KV_WORDS
+                                    + ((n0 + lane % 16) * ATT_VS + ke) // 2
+                                ),
+                                result_type=v4f,
+                            ).bitcast(fx.BFloat16)
+                            oacc = fx.Vector(
+                                rocdl.mfma_f32_16x16x32_bf16(
+                                    T.vec(4, T.f32), [a, bv, oacc]
+                                )
                             )
-                if tid < 48:
-                    put(part, pbase + 24 * 256 + tid, lds_ld(xs, ATT_M_OFF + tid))
+                        if lane < 4 * HPK:  # rows (heads) 4 (lane // 16) + i < HPK
+                            for i in range_constexpr(4):
+                                put(
+                                    part,
+                                    pbase
+                                    + (kvw * HPK + 4 * (lane // 16) + i) * 256
+                                    + n0
+                                    + lane % 16,
+                                    oacc[i],
+                                )
+
+                if const_expr(KVA == 2):
+                    pvphase()
+                else:
+                    if wave < 4:
+                        pvphase()
+                if tid < 2 * HQ_A:
+                    put(part, pbase + HQ_A * 256 + tid, lds_ld(xs, ATT_M_OFF + tid))
                 gpu.barrier()
 
             def stage_qsa_attn(layer):
@@ -4522,7 +4788,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                 scores and select run elsewhere. It comes after the scores / select stages in program order (right
                 before the attention): on the CTAs they leave idle it still starts right after the prep, and on a CTA
                 that also has a scores tile (a context past ~8k widens the scores) it no longer delays that tile."""
-                tt = placed(LY.tail_base(R, NT) if QH is None else QH.tail)
+                tt = placed(LY.tail_base(R, NT, TPW) if QH is None else QH.tail)
                 if tt < NT:
                     attn_task(
                         layer,
@@ -4535,20 +4801,20 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
             def stage_qsa_merge(layer):
                 """Task (token, head): combine the chunk partials, sigmoid gate -> og."""
                 qp = mb(layer, "qp")
-                NTASK = NT * LY.MERGE_TASKS
+                NTASK = NT * GM.MERGE_TASKS
                 MG = G
                 nloop = (NTASK - bid + MG - 1) // MG
                 for it, _c in range(fx.Int32(0), nloop, 1, init=[fx.Int32(0)]):
                     it = fx.Int32(it)
                     task = bid + it * MG
-                    t = task // LY.MERGE_TASKS
-                    h = task % LY.MERGE_TASKS
+                    t = task // GM.MERGE_TASKS
+                    h = task % GM.MERGE_TASKS
                     part = mb(layer, "part")
                     NC = LY.ATT_CHUNKS
-                    tb = t * LY.ATT_TASKS * LY.PART_STRIDE
+                    tb = t * LY.ATT_TASKS * GM.PART_STRIDE
                     if tid < NC:
-                        pb = tb + tid * LY.PART_STRIDE + 24 * 256
-                        ml = poll([(part, pb + h, 1), (part, pb + 24 + h, 1)])
+                        pb = tb + tid * GM.PART_STRIDE + GM.HQ * 256
+                        ml = poll([(part, pb + h, 1), (part, pb + GM.HQ + h, 1)])
                         lds_st(xs, OUTS + tid, ml[0][0].bitcast(fx.Float32))
                         lds_st(xs, OUTS + 64 + tid, ml[1][0].bitcast(fx.Float32))
                     gpu.barrier()
@@ -4561,13 +4827,13 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                         O = fx.Float32(0.0)
                         got = poll(
                             [
-                                (part, tb + cc * LY.PART_STRIDE + h * 256 + d, 1)
+                                (part, tb + cc * GM.PART_STRIDE + h * 256 + d, 1)
                                 for cc in range(NC)
                             ]
                             + [
                                 (
                                     qp,
-                                    t * (LY.QP_ROWS // 2) + (h * 512 + 256 + d) // 2,
+                                    t * (GM.QP_ROWS // 2) + (h * 512 + 256 + d) // 2,
                                     1,
                                 )
                             ],
@@ -4588,7 +4854,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                     if tid < 128:
                         put(
                             mb(layer, "og"),
-                            t * (GDN_VAL_DIM // 2) + h * 128 + tid,
+                            t * (GM.VAL_DIM // 2) + h * 128 + tid,
                             lds_ld(xi, OUTS + 128 + tid),
                         )
                     # max |og| of (row, head) for the o_proj FP8 activation scale (waves 0, 1 hold the 256 values)
@@ -4602,7 +4868,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                     if tid == 0:
                         put(
                             mb(layer, "og_amax"),
-                            t * 24 + h,
+                            t * GM.HQ + h,
                             fx.max(lds_ld(red, 0), lds_ld(red, 1)),
                         )
                     gpu.barrier()
@@ -4879,6 +5145,36 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                         lds_st(xi, PREP_OFF + 2 * tid, fx.Int32(nid))
                         lds_st(xi, PREP_OFF + 2 * tid + 1, fx.Int32(nid >> 32))
                     gpu.barrier()
+                    DW = LY.NGRAM_DIM // 4  # 40 dwords per head row
+                    XNG = (
+                        LY.X_EMB_PAIRS
+                    )  # region X: the n-gram heads after the embedding
+                    if const_expr(TPW > 1):
+                        # the owner pushes row t's token embedding and its n-gram heads' FP8 rows (raw words)
+                        xemb_push(t, _uniform(lds_ld(xi, EMB_TOK + t)))
+                        for rr in range_constexpr((NH + WAVES - 1) // WAVES):
+                            hd = wave + WAVES * rr
+                            if hd < NH:
+                                lo = _uniform(lds_ld(xi, PREP_OFF + 2 * hd))
+                                hi = _uniform(lds_ld(xi, PREP_OFF + 2 * hd + 1))
+                                own, loc = x_owner(
+                                    (fx.Int64(hi) << 32) | fx.Int64(fx.Uint32(lo)),
+                                    ptr(GI, LY.G_NGRAM_ROWS),
+                                )
+                                if own == fx.Int64(rank):
+                                    r_row = _rsrc(
+                                        ptr(GI, LY.G_NGRAM_W) + loc * LY.NGRAM_DIM
+                                    )
+                                    if lane < DW:
+                                        word = fx.Int32(
+                                            bo.buffer_load(
+                                                r_row, lane, vec_width=1, dtype=T.i32
+                                            )
+                                        )
+                                        x_store(
+                                            t * LY.X_ROW_PAIRS + XNG + hd * DW + lane,
+                                            [word],
+                                        )
                     scale = fx.Float32(
                         fx.BFloat16(
                             bo.buffer_load(
@@ -4890,23 +5186,43 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                         )
                     )
                     r_emb = _rsrc(ptr(GI, LY.G_PLE_EMB))
-                    DW = LY.NGRAM_DIM // 4  # 40 dwords per head row
                     for rr in range_constexpr((NH + WAVES - 1) // WAVES):
                         hd = wave + WAVES * rr
                         if hd < NH:
-                            lo = _uniform(lds_ld(xi, PREP_OFF + 2 * hd))
-                            hi = _uniform(lds_ld(xi, PREP_OFF + 2 * hd + 1))
-                            rowaddr = (
-                                ptr(GI, LY.G_NGRAM_W)
-                                + ((fx.Int64(hi) << 32) | fx.Int64(fx.Uint32(lo)))
-                                * LY.NGRAM_DIM
-                            )
-                            if lane < DW:
-                                word = fx.Int32(
-                                    bo.buffer_load(
-                                        _rsrc(rowaddr), lane, vec_width=1, dtype=T.i32
-                                    )
+                            if const_expr(TPW == 1):
+                                lo = _uniform(lds_ld(xi, PREP_OFF + 2 * hd))
+                                hi = _uniform(lds_ld(xi, PREP_OFF + 2 * hd + 1))
+                                rowaddr = (
+                                    ptr(GI, LY.G_NGRAM_W)
+                                    + ((fx.Int64(hi) << 32) | fx.Int64(fx.Uint32(lo)))
+                                    * LY.NGRAM_DIM
                                 )
+                            if lane < DW:
+                                if const_expr(TPW == 1):
+                                    word = fx.Int32(
+                                        bo.buffer_load(
+                                            _rsrc(rowaddr),
+                                            lane,
+                                            vec_width=1,
+                                            dtype=T.i32,
+                                        )
+                                    )
+                                else:
+                                    word = poll(
+                                        [
+                                            (
+                                                x_own(),
+                                                t * LY.X_ROW_PAIRS
+                                                + XNG
+                                                + hd * DW
+                                                + lane,
+                                                1,
+                                                None,
+                                                CM_SYS,
+                                                peer_tag(0),
+                                            )
+                                        ]
+                                    )[0][0]
                                 one = fx.Float32(1.0).ir_value()
                                 vals = []
                                 for half in range_constexpr(2):
@@ -4969,7 +5285,28 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                 NQE = HIDDEN // 4
                 NQH = HC_DIM // 4
 
+                if const_expr(TPW > 1):
+                    # the vocab-sharded embedding: CTA t < S pushes row t if this rank owns its token (region X)
+                    if bid < NT:
+                        xemb_push(bid, _uniform(lds_ld(xi, EMB_TOK + bid)))
+
                 def emb_quad(t, q):
+                    if const_expr(TPW > 1):
+                        # (every word was polled by this CTA's row norms)
+                        w = fx.Vector(
+                            bo.buffer_load(
+                                _rsrc(x_own()),
+                                (t * LY.X_ROW_PAIRS + 2 * q) * 2,
+                                vec_width=4,
+                                dtype=T.i32,
+                                cache_modifier=CM_SYS,
+                            )
+                        )
+                        return (
+                            fx.Vector.from_elements([w[0], w[2]], fx.Int32)
+                            .bitcast(fx.BFloat16)
+                            .to(fx.Float32)
+                        )
                     tok = lds_ld(xi, EMB_TOK + t)
                     w = fx.Vector(
                         bo.buffer_load(
@@ -4994,8 +5331,29 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                     t = t0 + wave
                     if t < NT:
                         ae = fx.Float32(0.0)
+                        if const_expr(TPW > 1):
+                            xg = poll(
+                                [
+                                    (
+                                        x_own(),
+                                        t * LY.X_ROW_PAIRS + 2 * (lane + 64 * i),
+                                        2,
+                                        None,
+                                        CM_SYS,
+                                        peer_tag(0),
+                                    )
+                                    for i in range(NQE // 64)
+                                ]
+                            )
                         for i in range_constexpr(NQE // 64):
-                            v = emb_quad(t, lane + 64 * i)
+                            if const_expr(TPW > 1):
+                                v = (
+                                    fx.Vector.from_elements(xg[i], fx.Int32)
+                                    .bitcast(fx.BFloat16)
+                                    .to(fx.Float32)
+                                )
+                            else:
+                                v = emb_quad(t, lane + 64 * i)
                             ae = (
                                 ae
                                 + v[0] * v[0]
@@ -5301,7 +5659,10 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                         ),
                     )
                 gpu.barrier()
-                src = ("embed", ptr(GI, LY.G_EMBED_W))
+                if const_expr(TPW == 1):
+                    src = ("embed", ptr(GI, LY.G_EMBED_W))
+                else:
+                    src = ("xemb", x_own())
                 stage_prelude()
                 tid = fresh(tid0)
                 lane = tid % 64
@@ -5383,14 +5744,14 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                 lane = tid % 64
                 wave = tid // 64
                 h1 = ("mb", mb(li, "h1"), "mb", mb(li, "h1ssq"), LY.NPART)
-                mbase = LY.mixm_base(kind, NT, 1) + LY.mix_shift(mix_branch(h1))
+                mbase = LY.mixm_base(kind, NT, TPW) + LY.mix_shift(mix_branch(h1))
                 stage_mix(
                     li, "m", h1, LY.P_HCM_NORM, LY.P_HCM_DOWN, LY.P_HCM_UP, base=mbase
                 )
                 tid = fresh(tid0)
                 lane = tid % 64
                 wave = tid // 64
-                stage_router(li, LY.router_base(kind, NT, mix_branch(h1), 1))
+                stage_router(li, LY.router_base(kind, NT, mix_branch(h1), TPW))
                 tid = fresh(tid0)
                 lane = tid % 64
                 wave = tid // 64

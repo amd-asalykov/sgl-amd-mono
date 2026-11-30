@@ -225,28 +225,28 @@ def scores_ctas(R):
     return (R * (2048 // 16 + 1) + 7) // 8
 
 
-def tail_base(R, T):
+def tail_base(R, T, tp):
     """QSA attention tail chunk of row t on CTA tail_base + t (stage qsa_tail): past the index scores' CTAs, or,
-    if that reaches the select CTAs, just below the prep CTAs. Placement only: the tail polls prep outputs
-    alone, so any CTA range is deadlock-free."""
-    base = (SCORES_BASE + scores_ctas(R)) % 256
+    if that reaches the select CTAs, just below the prep CTAs (at TP ``tp``: the rank's prep / scores bases).
+    Placement only: the tail polls prep outputs alone, so any CTA range is deadlock-free."""
+    g = geom(tp)
+    base = (g.SCORES_BASE + scores_ctas(R)) % 256
     if _tail_ctas(base, T) & set(range(sel2_cta0(T), 256)):
-        base = PREP_BASE - T
+        base = g.PREP_BASE - T
     return base
 
 
 def _check_tail_base():
-    for R in range(1, 9):
-        for L in range(1, 32 // R + 1):
-            T = R * L
-            tail = _tail_ctas(tail_base(R, T), T)
-            prep = {(PREP_BASE + k) % 256 for k in range(PREP_IDX_CTA0 + R)}
-            scores = {(SCORES_BASE + k) % 256 for k in range(scores_ctas(R))}
-            sel = set(range(sel2_cta0(T), 256))
-            assert not tail & (prep | scores | sel), (R, L)
-
-
-_check_tail_base()
+    for tp in TP_SIZES:
+        g = geom(tp)
+        for R in range(1, 9):
+            for L in range(1, 32 // R + 1):
+                T = R * L
+                tail = _tail_ctas(tail_base(R, T, tp), T)
+                prep = {(g.PREP_BASE + k) % 256 for k in range(g.PREP_IDX_CTA0 + R)}
+                scores = {(g.SCORES_BASE + k) % 256 for k in range(scores_ctas(R))}
+                sel = set(range(sel2_cta0(T), 256))
+                assert not tail & (prep | scores | sel), (tp, R, L)
 
 
 # QSA index-chain hoist: qsa_proj runs its task n on tile (n + k0) % QP_RG, k0 = the
@@ -275,50 +275,53 @@ def qsa_inline(T: int) -> bool:
 
 
 @functools.cache
-def qsa_hoist(R: int, L: int):
-    """The QsaHoist geometry of R requests x L rows, or None (plain qsa_proj order).
-    Only with the inline index prep, so the chain has no index-prep stage."""
+def qsa_hoist(R: int, L: int, tp: int):
+    """The QsaHoist geometry of R requests x L rows at TP ``tp`` (the rank's qsa_proj rows and
+    prep CTAs), or None (plain qsa_proj order). Only with the inline index prep, so the chain
+    has no index-prep stage."""
+    g = geom(tp)
     T = R * L
     if not qsa_inline(T):
         return None
     sbase = BLOCKS - T - scores_ctas(R)
-    extra = QP_RG - BLOCKS
-    nti_plain = (QP_RG + BLOCKS - 1) // BLOCKS - 1
-    if sbase < T + PREP_IDX_CTA0 or extra <= 0:
+    extra = g.QP_RG - BLOCKS
+    nti_plain = (g.QP_RG + BLOCKS - 1) // BLOCKS - 1
+    if sbase < T + g.PREP_IDX_CTA0 or extra <= 0:
         return None
     nti = (extra + sbase - 1) // sbase
     if nti > nti_plain:
         return None
-    prep = set(range(PREP_BASE, PREP_BASE + PREP_IDX_CTA0))
+    prep = set(range(g.PREP_BASE, g.PREP_BASE + g.PREP_IDX_CTA0))
     tail = sbase - T
     if {(tail + t) % BLOCKS for t in range(T)} & prep:
-        tail = (PREP_BASE - T) % BLOCKS
-    assert all(0 <= (tail + t) % BLOCKS < sbase for t in range(T)), (R, L)
-    return QsaHoist(sbase=sbase, k0=QP_K_OFF // 16, nti=nti, tail=tail)
+        tail = (g.PREP_BASE - T) % BLOCKS
+    assert all(0 <= (tail + t) % BLOCKS < sbase for t in range(T)), (R, L, tp)
+    return QsaHoist(sbase=sbase, k0=g.QP_K_OFF // 16, nti=nti, tail=tail)
 
 
 def _check_qsa_hoist():
     """Replays the kernel's hoisted qsa_proj tile mapping (stage_qsa_proj "r0" / "r123":
-    the clamp to the last tile and the last round's live mask included): round 0 holds
-    every KV and index tile, and the two parts compute every tile exactly once."""
-    extra = QP_RG - BLOCKS
-    for R in range(1, 9):
-        for L in range(1, 32 // R + 1):
-            h = qsa_hoist(R, L)
-            if h is None:
-                continue
-            r0 = [(bid + h.k0) % QP_RG for bid in range(BLOCKS)]
-            assert set(range(QP_K_OFF // 16, QP_RG)) <= set(r0), (R, L)
-            later = [
-                (BLOCKS + min(bid + i * h.sbase, extra - 1) + h.k0) % QP_RG
-                for bid in range(h.sbase)
-                for i in range(h.nti)
-                if extra % h.sbase == 0 or i + 1 < h.nti or bid + i * h.sbase < extra
-            ]
-            assert sorted(r0 + later) == list(range(QP_RG)), (R, L)
-
-
-_check_qsa_hoist()
+    the clamp to the last tile and the last round's live mask included) at every TP: round 0
+    holds every KV and index tile, and the two parts compute every tile exactly once."""
+    for tp in TP_SIZES:
+        g = geom(tp)
+        extra = g.QP_RG - BLOCKS
+        for R in range(1, 9):
+            for L in range(1, 32 // R + 1):
+                h = qsa_hoist(R, L, tp)
+                if h is None:
+                    continue
+                r0 = [(bid + h.k0) % g.QP_RG for bid in range(BLOCKS)]
+                assert set(range(g.QP_K_OFF // 16, g.QP_RG)) <= set(r0), (R, L, tp)
+                later = [
+                    (BLOCKS + min(bid + i * h.sbase, extra - 1) + h.k0) % g.QP_RG
+                    for bid in range(h.sbase)
+                    for i in range(h.nti)
+                    if extra % h.sbase == 0
+                    or i + 1 < h.nti
+                    or bid + i * h.sbase < extra
+                ]
+                assert sorted(r0 + later) == list(range(g.QP_RG)), (R, L, tp)
 
 
 SEL_STRIDE = 1026  # pairs per token: (block, loc) as 2 pairs each, count at pair 1024
@@ -364,7 +367,10 @@ BA_ROWS = 128  # SGLang pads in_proj_ba (96 rows) to 128 for AITER's CK GEMM
 # global row (index n_layers of the table)
 G_POS, G_LOC, G_REQ, G_SEQ = 0, 1, 2, 3
 G_RTT, G_COS, G_ROPEPOS, G_MAMBA_MAP = 4, 5, 6, 7
-G_PLE_EMB = 9  # (slot 8 is unused)
+# TP > 1: rows of this rank's vocab shard of the token embedding (SGLang's
+# VocabParallelEmbedding: rank r holds rows [r * n, (r + 1) * n))
+G_VOCAB_ROWS = 8
+G_PLE_EMB = 9
 G_FIN_OUT = 10  # final mixer output x [T, HIDDEN] bf16 (final_mix launches)
 G_HIN_SSQ, G_HOUT_SSQ = 11, 12  # f32 [T, 4, NPART] sum-of-squares of h_in / h_out
 G_INPUT_IDS, G_EMBED_W = 13, 14
@@ -377,12 +383,22 @@ G_MTP_HIN = 20
 # pre_fc_norm_embedding [HIDDEN], pre_fc_norm_hidden [HC_DIM] (bf16)
 G_MTP_PE, G_MTP_PH = 21, 22
 G_MTP_FCE, G_MTP_FCH = 23, 24  # packed bf16 fc_embedding / fc_hidden [HIDDEN, HIDDEN]
+# TP > 1: rows of this rank's vocab shard of the PLE n-gram table (from global row
+# rank * n)
+G_NGRAM_ROWS = 25
 NGRAM_HEADS, NGRAM_DIM, HEADS_PER_NGRAM = 16, 160, 8
 PRELUDE_CTA0 = 224  # CTAs [224, 224 + T): PLE n-gram rows of verify row t
 CONV_SLOT_BYTES = 10240 * 3 * 2  # bf16 [10240, 3] per mamba slot
 SSM_SLOT_BYTES = 48 * 128 * 128 * 4  # f32 [48, 128, 128] per mamba slot
 SSM_STEP_WORDS = 48 * 128 * 128
 LAUNCH_SLOTS = 64  # tag = step * LAUNCH_SLOTS + launch_id + 1
+
+
+def og_amax_words(T, tp):
+    """og_amax words a row: one per (value head, core task), 2 when out_proj applies the gated norm
+    (TP 1: HV x MAX_CORE_SPLIT covers both; TP 2's 8-way core split needs the 2 x HV x split)."""
+    g = geom(tp)
+    return max(g.HV * g.MAX_CORE_SPLIT, 2 * g.HV * core_split(T, tp))
 
 
 def scratch_layout(n_layers: int, T: int, R: int, tp: int):
@@ -423,8 +439,8 @@ def scratch_layout(n_layers: int, T: int, R: int, tp: int):
         # per (token, head, split) sum of squares of the GDN output
         add(p + "ssq", T * g.HV * g.MAX_CORE_SPLIT)
         # per (row, producer task) max |og| (the FP8 activation scale); with the norm in out_proj
-        # (sum of o^2, max |og|), 2 words, so 2 * core_split <= MAX_CORE_SPLIT (asserted by the kernel)
-        add(p + "og_amax", T * g.HV * g.MAX_CORE_SPLIT)
+        # (sum of o^2, max |og|), 2 words a core task (og_amax_words; asserted by the kernel)
+        add(p + "og_amax", T * og_amax_words(T, tp))
         add(p + "h1", T * HC_DIM // 2)  # bf16 pairs
         add(p + "h1ssq", T * 4 * NPART)
         add(p + "logit", T * ROUTER_ROWS)  # f32
@@ -573,6 +589,11 @@ PEER_REGIONS = (
     "X",
 )  # attention AR (out_proj / o_proj), MoE AR (down), prelude
 PEER_ALIGN = 4096
+# region X (the prelude / MTP vocab-shard exchange): a row t of [X_ROW_PAIRS tagged
+# pairs]: the token embedding (X_EMB_PAIRS bf16 pairs), then the 16 PLE n-gram heads'
+# FP8 rows (NGRAM_DIM / 4 words each), each pushed by the rank owning it
+X_EMB_PAIRS = 2560 // 2
+X_ROW_PAIRS = X_EMB_PAIRS + 16 * 160 // 4  # 1920
 PEER_PAIRS_A_TILE = 8  # bf16 pairs a (row group, row) tile line: 16 columns
 LAUNCHES_PER_VERIFY = 13  # odd: the running launch parity alternates across steps
 
@@ -600,6 +621,7 @@ def peer_layout(tp: int, S: int) -> dict:
     assert tp <= FLAG_WORDS
     src = OUT_RG * S * PEER_PAIRS_A_TILE * 8  # = S * HIDDEN * 4 bytes
     part = padded(tp * src, PEER_ALIGN)
+    assert tp == 1 or S * X_ROW_PAIRS * 8 <= part, "region X rows"
     out, off = {}, 0
     for name in PEER_REGIONS:
         out[name] = off
@@ -615,12 +637,35 @@ def peer_pair(src: int, rg: int, t: int, p: int, S: int) -> int:
 
 
 def verify_parity(step: int, launch_id: int) -> int:
-    """The peer-buffer half of a verify launch: a running launch count (13 launches
-    a step, odd, so it alternates across steps too; the tag's parity does not:
-    launch 12 and the next step's launch 0 share it)."""
+    """The peer-buffer half of a verify launch: ``step * 13 + launch_id`` (the
+    model's 13 launches a step, so it alternates across steps too; the tag's parity
+    does not: launch 12 and the next step's launch 0 share it). With n launches a
+    step, the last and the next step's launch 0 differ in parity iff n is odd
+    (``check_parity_launches``; the runner refuses an even count at TP > 1). The
+    halves are a second safeguard: consecutive launches never race on a region
+    anyway (a launch ends on F, the next starts on A, and a rank's push into a
+    region waits on its combine of the other, which needs every peer past its reads
+    of the first)."""
     return (step * LAUNCHES_PER_VERIFY + launch_id) & 1
+
+
+def check_parity_launches(n_launches: int, tp: int) -> None:
+    """``verify_parity`` alternates across a step boundary only with an odd launch
+    count a step (13 at 48 layers; test models: 8 layers -> 3, 4 -> 2 refused)."""
+    if tp > 1 and n_launches % 2 == 0:
+        raise ValueError(
+            f"Qwen3.8-Flash-Next monokernel: TP {tp} needs an odd launch count a "
+            f"verify step (the peer-buffer parity), got {n_launches}"
+        )
 
 
 def draft_parity(step: int) -> int:
     """The peer-buffer half of a draft launch (one launch a step)."""
     return step & 1
+
+
+_check_tail_base()
+
+
+# after geom(): the hoist check covers every TP size
+_check_qsa_hoist()

@@ -108,6 +108,37 @@ def test_scratch_layout_tp(T, R):
             assert sizes[f"L0.{name}"] == ref[f"L0.{name}"], name
 
 
+@pytest.mark.parametrize("tp", [1, 2, 4])
+@pytest.mark.parametrize("T,R", [(4, 1), (8, 2), (16, 4), (32, 8)])
+def test_scratch_holds_the_rank_stages(tp, T, R):
+    """Every per-rank mailbox holds what its producer writes: the GDN core's per (row, task)
+    (ssq, max |og|) pairs (2 a task under the out_proj gated norm), og [S][VAL_DIM], q / kvnew of
+    the rank's heads, mid [pairs][I]."""
+    g = LY.geom(tp)
+    sizes = _sizes(*LY.scratch_layout(6, T, R, tp))
+    tasks = g.HV * LY.core_split(T, tp)
+    assert tasks == 192
+    assert sizes["L0.og_amax"] >= T * 2 * tasks * 8 and sizes["L0.ssq"] >= T * tasks * 8
+    assert sizes["L0.og"] >= T * g.VAL_DIM // 2 * 8 and g.VAL_DIM == g.HQ * 256
+    assert (
+        sizes["L0.q"] >= T * g.HQ * 128 * 8 and sizes["L0.kvnew"] >= T * g.KV * 256 * 8
+    )
+    assert sizes["L0.mid"] >= LY.MOE_PAIR * T * g.MOE_INTER // 2 * 8
+
+
+@pytest.mark.parametrize("tp", [1, 2, 4])
+def test_tail_base_at_tp(tp):
+    """The QSA attention tail chunks sit off the rank's prep, index-score and select CTAs."""
+    g = LY.geom(tp)
+    for R in range(1, 9):
+        for L in range(1, 32 // R + 1):
+            T = R * L
+            tail = {(LY.tail_base(R, T, tp) + t) % 256 for t in range(T)}
+            prep = {(g.PREP_BASE + k) % 256 for k in range(g.PREP_IDX_CTA0 + R)}
+            scores = {(g.SCORES_BASE + k) % 256 for k in range(LY.scores_ctas(R))}
+            assert not tail & (prep | scores | set(range(LY.sel2_cta0(T), 256)))
+
+
 def _sizes(regions, total):
     names = sorted(regions, key=regions.get)
     ends = [regions[n] for n in names[1:]] + [total]
@@ -322,6 +353,45 @@ def test_peer_layout_size():
         LY.peer_layout(2, 33)
 
 
+@pytest.mark.parametrize("tp", [2, 4])
+def test_region_x_holds_the_vocab_rows(tp):
+    # region X: row t = the token embedding (1280 bf16 pairs), then
+    # the 16 n-gram heads' FP8 rows (40 words each), MAX_T rows in one region-parity
+    assert LY.X_EMB_PAIRS == HIDDEN // 2
+    assert LY.X_ROW_PAIRS == LY.X_EMB_PAIRS + LY.NGRAM_HEADS * LY.NGRAM_DIM // 4
+    pl = LY.peer_layout(tp, C.MAX_T)
+    assert C.MAX_T * LY.X_ROW_PAIRS * 8 <= pl["_parity"]
+    assert pl["X"] + 2 * pl["_parity"] <= pl["flags"]
+
+
+def test_shard_rows_and_starts():
+    from sgl_amd_mono.qwen38_flash_next.gfx950 import runner as R
+
+    emb = torch.empty(C.VOCAB // 2, HIDDEN, device=META)
+    table = torch.empty(LY.geom(2).NGRAM_ROWS, LY.NGRAM_DIM, device=META)
+    for rank in (0, 1):
+        r = object.__new__(R.VerifyRunner)
+        r.tp, r.rank = 2, rank
+        ngram = {"table": table, "start": rank * table.shape[0]}
+        r.check_shards(emb, ngram)
+        g = [0] * LY.N_PTR
+        r.shard_rows(g, emb, ngram)
+        assert g[LY.G_VOCAB_ROWS] == C.VOCAB // 2
+        assert g[LY.G_NGRAM_ROWS] == C.NGRAM_ROWS // 2
+        with pytest.raises(ValueError):  # a shard from another rank's row
+            r.check_shards(emb, {"table": table, "start": (1 - rank) * table.shape[0]})
+        with pytest.raises(ValueError):  # the full (replicated) embedding
+            r.check_shards(torch.empty(C.VOCAB, HIDDEN, device=META), ngram)
+    # the free global slots the shard rows take
+    used = [v for k, v in vars(LY).items() if k.startswith("G_") and k not in ("G_VOCAB_ROWS", "G_NGRAM_ROWS")]  # fmt: skip
+    assert LY.G_VOCAB_ROWS not in used and LY.G_NGRAM_ROWS not in used
+    r1 = object.__new__(R.VerifyRunner)
+    g = [0] * LY.N_PTR
+    r1.shard_rows(g, emb, None)  # TP 1: nothing
+    r1.check_shards(emb, None)
+    assert not any(g)
+
+
 def test_launch_parity_alternates():
     # consecutive launches always use the other half, across step boundaries too
     seq = [
@@ -340,6 +410,32 @@ def test_launches_per_verify_is_the_plan():
 
     kinds = ["qsa" if i % 4 == 3 else "gdn" for i in range(48)]
     assert len(launch_plans(kinds)) == LY.LAUNCHES_PER_VERIFY
+
+
+@pytest.mark.parametrize("n_launches", [2, 3, 4, 13])
+def test_parity_alternates_at_odd_launch_counts(n_launches):
+    # verify_parity alternates across a step boundary iff the launch count is odd;
+    # the runner refuses an even count at TP > 1 (and accepts anything at TP 1)
+    seq = [LY.verify_parity(s, i) for s in range(4) for i in range(n_launches)]
+    alternates = all(a != b for a, b in zip(seq, seq[1:]))
+    assert alternates == (n_launches % 2 == 1)
+    LY.check_parity_launches(n_launches, 1)
+    if alternates:
+        LY.check_parity_launches(n_launches, 2)
+    else:
+        with pytest.raises(ValueError):
+            LY.check_parity_launches(n_launches, 2)
+
+
+def test_draft_refuses_tp2_until_validated():
+    from sgl_amd_mono.qwen38_flash_next.gfx950 import runner as R
+
+    d = object.__new__(R.DraftRunner)
+    d.tp = 1
+    d.refuse_tp_launch()
+    d.tp = 2  # the MTP draft launch does not run at TP 2 yet
+    with pytest.raises(NotImplementedError):
+        d.refuse_tp_launch()
 
 
 # ---------------------------------------------------------------- host plumbing
@@ -394,7 +490,10 @@ def test_compile_in_lockstep(monkeypatch, no_capture, tp, rank, first):
     assert sorted(built) == keys and built[0] == first and barriers == ["g"]
     r.compile_in_lockstep(2, keys)  # once a batch size
     assert len(built) == 5 and len(barriers) == 1
-    with pytest.raises(NotImplementedError):
+    if tp > 2:  # TP 2 launches run, TP 4 not yet
+        with pytest.raises(NotImplementedError):
+            r.refuse_tp_launch()
+    else:
         r.refuse_tp_launch()
 
 
