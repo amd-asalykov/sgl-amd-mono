@@ -14,8 +14,8 @@ interface is the one of RFC sgl-project/sglang#43949.
 | launches per step | 13 | 1 |
 | other steps | SGLang's forward | SGLang's forward |
 
-GPU: gfx950 (MI355X), TP 1 or 2 (attention TP = MoE TP = TP, EP 1, no DP attention; at TP 2 each rank runs its
-shard and the all-reduces run inside the kernel). Weights: the Quark checkpoint `amd/Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8`
+GPU: gfx950 (MI355X), TP 1, 2 or 4 (attention TP = MoE TP = TP, EP 1, no DP attention; at TP > 1 each rank runs
+its shard and the all-reduces run inside the kernel; at TP 4 rank pairs hold copies of one QSA KV head). Weights: the Quark checkpoint `amd/Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8`
 (MXFP4 experts, W8A8 FP8 attention / GDN projections, FP8 PLE n-gram table).
 
 | file | contents |
@@ -202,7 +202,11 @@ Copied, and logged by SGLang at startup with their sizes: the bf16 tensors the k
 order (HC mixers, router with the shared expert's gate, PLE projections, MTP input fusion), packed from SGLang's
 params at build; the GDN layers' A (`-exp(A_log)`), `dt_bias` and gated-norm weight in f32; the FP8 projections
 SGLang keeps row-major (`in_proj_ba`: N is not a multiple of 64), zero-padded and shuffled; and the n-gram metadata as
-one table. The copies and the runners' buffers are allocated at build, before SGLang sizes the KV cache.
+one table. At TP 4 the rank's `in_proj_ba` has 24 rows, and SGLang serves an FP8 linear whose N is not a multiple of
+16 dequantized to bf16 on HIP: the plugin re-quantizes it per row (scale = row amax / 448), which recovers the
+checkpoint's FP8 codes exactly and its scales within bf16's rounding, so the kernel's b / a projection is the FP8 one of
+TP 1 and TP 2 (SGLang's own TP 4 forward computes it in bf16). The copies and the runners' buffers are allocated at
+build, before SGLang sizes the KV cache.
 
 At startup every tensor the kernel reads is checked (dtype, shape, contiguity, AITER's shuffle flag): a weight in
 another layout would not fault, it would produce plausible garbage, so the server refuses to start and names it.
@@ -295,7 +299,7 @@ of a step grows with it. Batches above 8 requests run SGLang's forward.
 - Model: Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8
 - conc <= 8
 - NEXTN with topk = 1, 3 draft steps, 4 draft tokens
-- TP 1 or 2 (TP 4: not yet)
+- TP 1, 2 or 4 (attention TP = MoE TP = TP, EP 1, no DP attention)
 - bf16 KV cache; `triton` or `aiter` attention backend
 - contexts up to 294,848 tokens
 - with SGLang's 4-slot index-key ring, a verify row past the pending group overwrites one of its members, and a
