@@ -120,6 +120,21 @@ def gu_kphases(T):
     return 1 if T <= 28 else 2
 
 
+def gu_wsplit(T, tp):
+    """Waves sharing one MoE gate/up task (an in-CTA K split, partials summed in LDS):
+    at TP > 1 the most (4, 2) that keeps the rank's (slot, tile) tasks in one round of
+    the 2048 waves. TP 2: T <= 4 (at most 41 x 20 tasks) 2, one round of 20 units a
+    wave instead of 40; TP 4: T <= 4 (41 x 10) 4, T = 8 (81 x 10) 2. TP 1 (1640
+    tasks at T = 4) and larger T: 1 (wave-level tasks)."""
+    if tp == 1 or gu_kphases(T) != 1:
+        return 1
+    tasks = max_slots(T) * geom(tp).GU_PAIRS
+    for wk in (4, 2):
+        if tasks * wk <= BLOCKS * WAVES:
+            return wk
+    return 1
+
+
 def dn_sg(T):
     """Expert slots per MoE down K-group: the staged [T][SG * 640] bf16 mid of a
     group must fit the LDS."""

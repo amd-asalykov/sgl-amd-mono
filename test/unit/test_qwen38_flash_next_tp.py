@@ -85,6 +85,19 @@ def test_moe_padding_matches_fusedmoe_at_tp(tp):
     assert (w13_dim, w2_dim) == (2 * g.MOE_INTER_PAD, g.MOE_INTER_PAD // 2)
 
 
+def test_gate_up_wave_split_keeps_one_round():
+    # the rank's gate/up (slot, tile) tasks x waves a task fit one round of the 2048 waves
+    want = {1: [1] * 8, 2: [2] + [1] * 7, 4: [4, 2] + [1] * 6}
+    for tp, ws in want.items():
+        got = [LY.gu_wsplit(T, tp) for T in range(4, 33, 4)]
+        assert got == ws, (tp, got)
+        for T, wk in zip(range(4, 33, 4), got):
+            if wk > 1:
+                assert (
+                    LY.max_slots(T) * LY.geom(tp).GU_PAIRS * wk <= LY.BLOCKS * LY.WAVES
+                )
+
+
 def test_bad_tp_is_refused():
     for tp in (0, 3, 8):
         with pytest.raises(ValueError):
