@@ -329,10 +329,11 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
     QI_OFF = W0 + 64  # scores: [4 S][QS] words of index q rows
     PREP_OFF = W0  # prep scratch
     PREP_KEYS = W0 + 1024  # index-key ring of a request's tokens: [L][128] f32
-    # inline index prep (layout.qsa_inline): scores' own compressed keys [R CN][64] words past the q rows
-    QI_INLINE = LY.qsa_inline(NT)
+    # inline index prep, only with the index-chain hoist (without it, at 3-8 draft decode rows, it measured slower):
+    # scores' own compressed keys [R CN][64] words past the q rows
+    QI_INLINE = QH is not None
     CK_OFF = QI_OFF + 4 * NT * 68
-    CK_NK1 = L // 4 + 1  # groups that can complete in L tokens
+    CK_NK1 = (L + 3) // 4  # groups that can complete in L consecutive tokens
     CK_NG = R * CK_NK1
     CK_NPS = (
         CK_NG + 3
@@ -3081,7 +3082,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
             def stage_qsa_proj(layer, part="all"):
                 """The fused q|gate / KV / index projection: part "all" (plain order: tile bid + i G), or with the
                 index-chain hoist (QH) "r0" (tile (bid + k0) % QP_RG: KV and index tiles in round 0) then, after the
-                chain, "r123" (tile 256 + m of the CTAs [0, ch0), m = bid + i ch0)."""
+                chain, "r123" (tile 256 + m of the CTAs [0, sbase), m = bid + i sbase)."""
                 qsplit = (
                     LY.QP_RG_QKV,
                     ptr(layer, LY.P_IP),
@@ -3102,23 +3103,23 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                     return
                 if const_expr(part == "r123"):
                     EXTRA = LY.QP_RG - G
-                    if bid < QH.ch0:
+                    if bid < QH.sbase:
                         act_gemm8(
                             lambda: stage_act8(mb(layer, "a.mixx")),
                             None,
                             None,
                             QH.nti,
                             lambda i: (
-                                (G + fx.min(bid + i * QH.ch0, EXTRA - 1) + QH.k0)
+                                (G + fx.min(bid + i * QH.sbase, EXTRA - 1) + QH.k0)
                                 % LY.QP_RG
                             ),
                             emit8_bf_rows(mb(layer, "qp"), LY.QP_ROWS // 2),
                             split=qsplit,
                             live=None
-                            if EXTRA % QH.ch0 == 0
+                            if EXTRA % QH.sbase == 0
                             else (
                                 lambda i: (
-                                    (bid + i * QH.ch0 < EXTRA)
+                                    (bid + i * QH.sbase < EXTRA)
                                     if i + 1 == QH.nti
                                     else None
                                 )
@@ -3137,13 +3138,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                         LY.QP_ROWS // 2,
                         valid=lambda i: bid + i * G < LY.QP_RG,
                     ),
-                    split=(
-                        LY.QP_RG_QKV,
-                        ptr(layer, LY.P_IP),
-                        ptr(layer, LY.P_IP_S),
-                        ptr(layer, LY.P_IP2),
-                        ptr(layer, LY.P_IP2_S),
-                    ),
+                    split=qsplit,
                 )
 
             def heads_norm_rope(
@@ -3222,9 +3217,46 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                 gpu.barrier()
                 return xext
 
+            def ring_rope_loads(layer, req, ps):
+                """The loads of the group starting at position ps (may be < 0: clamped) of request slot req: its 4
+                ring members (this thread's dim, tid % 128) and its rope position's 3 axes. Used by the index prep
+                and the inline scores' first level (scores_pre)."""
+                r_ring = _rsrc(ptr(layer, LY.P_RING))
+                r_rp = _rsrc(ptr(GI, LY.G_ROPEPOS))
+                psc = fx.max(ps, fx.Int32(0))
+                rmem = [
+                    fx.Float32(
+                        fx.BFloat16(
+                            bo.buffer_load(
+                                r_ring,
+                                (req * ring + fx.max(ps + m_, fx.Int32(0)) % ring) * 128
+                                + tid % 128,
+                                vec_width=1,
+                                dtype=T.bf16,
+                            )
+                        )
+                    )
+                    for m_ in range(4)
+                ]
+                rp_buf = [
+                    _uniform(
+                        fx.Int32(
+                            bo.buffer_load(
+                                r_rp,
+                                ((req * ring + psc % ring) * 3 + a) * 2,
+                                vec_width=1,
+                                dtype=T.i32,
+                            )
+                        )
+                    )
+                    for a in range(3)
+                ]
+                return rmem, rp_buf
+
             def stage_qsa_prep(layer, part="all"):
-                """part "qk": the attention q heads and the KV head(s); "idx": the index q / key ring / compression
-                (with the index-chain hoist, on the chain CTAs QH.pidx + r); "all": both (plain order)."""
+                """part "qk": the attention q heads and the KV head(s); "writes" (inline index prep, hoisted order,
+                after the attention): the index-key ring / RoPE-position / compressed-key stores; "all": both and the
+                index q / keys (plain order)."""
                 qp = mb(layer, "qp")
                 r_cos = _rsrc(ptr(GI, LY.G_COS))
                 ptask = placed(LY.PREP_BASE)
@@ -3316,16 +3348,11 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                                 bo.buffer_store(vw, r_v, e)
                         gpu.barrier()
                 if const_expr(part != "qk"):
-                    # part "writes" (inline index prep, stage qsa_idx_writes): only the ring / rope-position /
+                    # part "writes" (inline index prep, only with the hoist): only the ring / rope-position /
                     # compressed-key stores (the scores CTAs computed qi and the batch's compressed keys themselves)
                     WR = part == "writes"
-                    itask = (
-                        placed(
-                            LY.PREP_BASE + LY.PREP_IDX_CTA0 if QH is None else QH.pidx
-                        )
-                        if part in ("idx", "writes")
-                        else ptask - LY.PREP_IDX_CTA0
-                    )
+                    assert not WR or QH is not None
+                    itask = placed(QH.sbase) if WR else ptask - LY.PREP_IDX_CTA0
                     if (itask >= 0) & (itask < R):
                         r = itask
                         tok0 = r * L
@@ -3365,39 +3392,8 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                                 pos - 3
                             )  # group start: rope position of the first member
                             psc = fx.max(ps, fx.Int32(0))
-                            rmem = [
-                                fx.Float32(
-                                    fx.BFloat16(
-                                        bo.buffer_load(
-                                            r_ring,
-                                            (
-                                                req * ring
-                                                + fx.max(pos - 3 + g, fx.Int32(0))
-                                                % ring
-                                            )
-                                            * 128
-                                            + tidk,
-                                            vec_width=1,
-                                            dtype=T.bf16,
-                                        )
-                                    )
-                                )
-                                for g in range(4)
-                            ]
+                            rmem, rp_buf = ring_rope_loads(layer, req, ps)
                             tsb = ps - pos0
-                            rp_buf = [
-                                _uniform(
-                                    fx.Int32(
-                                        bo.buffer_load(
-                                            r_rp,
-                                            ((req * ring + psc % ring) * 3 + a) * 2,
-                                            vec_width=1,
-                                            dtype=T.i32,
-                                        )
-                                    )
-                                )
-                                for a in range(3)
-                            ]
 
                             done = (pos + 1) % 4 == 0
 
@@ -3558,7 +3554,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                     )
                 return out
 
-            def scores_inline_prep(layer, inb0, r0, gf0, bc0, kb0, pre=None):
+            def scores_inline_prep(layer, inb0, r0, gf0, bc0, kb0, pre):
                 """(QI_INLINE) What the index prep published, computed by this scores CTA: the index q rows of every batch
                 row (norm + rope, prep's heads_norm_rope -> QI_OFF [4 S][QS]) and the compressed key of every group
                 completed inside the batch (prep's code, 4 groups a pass on the thread quarters -> CK_OFF). Same code
@@ -3567,8 +3563,6 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                 the start of the layer); the batch members' index k share it."""
                 qp = mb(layer, "qp")
                 r_cos = _rsrc(ptr(GI, LY.G_COS))
-                r_ring = _rsrc(ptr(layer, LY.P_RING))
-                r_rp = _rsrc(ptr(GI, LY.G_ROPEPOS))
                 NPS = CK_NPS
                 qtr = tid // 128
                 e = tid % 128
@@ -3584,41 +3578,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                 for p_ in range_constexpr(NPS):
                     r, k, req, pos0, tok0, g, valid = ck_group(p_)
                     ps = g * 4  # group start: rope position of the first member
-                    psc = fx.max(ps, fx.Int32(0))
-                    if const_expr(pre is not None):
-                        rmem, rp_buf = pre[p_]
-                    else:
-                        rmem = [
-                            fx.Float32(
-                                fx.BFloat16(
-                                    bo.buffer_load(
-                                        r_ring,
-                                        (
-                                            req * ring
-                                            + fx.max(ps + m_, fx.Int32(0)) % ring
-                                        )
-                                        * 128
-                                        + e,
-                                        vec_width=1,
-                                        dtype=T.bf16,
-                                    )
-                                )
-                            )
-                            for m_ in range(4)
-                        ]
-                        rp_buf = [
-                            _uniform(
-                                fx.Int32(
-                                    bo.buffer_load(
-                                        r_rp,
-                                        ((req * ring + psc % ring) * 3 + a) * 2,
-                                        vec_width=1,
-                                        dtype=T.i32,
-                                    )
-                                )
-                            )
-                            for a in range(3)
-                        ]
+                    rmem, rp_buf = pre[p_]
                     tsb = ps - pos0
 
                     def sp3(a, tsb=tsb, rp_buf=rp_buf, valid=valid, tok0=tok0):
@@ -3701,7 +3661,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                 return r, pos0, gfirst, blk, bc, rtt_row
 
             def scores_pre(layer):
-                """(QH and QI_INLINE) The first level of the index scores' dependent load chains, issued at the start of
+                """(QH) The first level of the index scores' dependent load chains, issued at the start of
                 the QSA layer (they land during qsa_proj round 0): the wave's first item's req_to_token entry (-> its
                 compressed-key slot) and, per compression pass, the group's ring members and its rope position (-> its
                 cos / sin). The second level is issued right before the qp poll."""
@@ -3709,41 +3669,11 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                 gw = stask * WAVES + wave
                 r, pos0, gfirst, blk, bc, rtt_row = scores_item(gw)
                 rtt0 = rtt_at(rtt_row, bc * 4)
-                r_ring = _rsrc(ptr(layer, LY.P_RING))
-                r_rp = _rsrc(ptr(GI, LY.G_ROPEPOS))
                 passes = []
                 for p_ in range_constexpr(CK_NPS):
                     r, k, req, pos0, tok0, g, valid = ck_group(p_)
                     ps = g * 4  # group start: rope position of the first member
-                    psc = fx.max(ps, fx.Int32(0))
-                    rmem = [
-                        fx.Float32(
-                            fx.BFloat16(
-                                bo.buffer_load(
-                                    r_ring,
-                                    (req * ring + fx.max(ps + m_, fx.Int32(0)) % ring)
-                                    * 128
-                                    + tid % 128,
-                                    vec_width=1,
-                                    dtype=T.bf16,
-                                )
-                            )
-                        )
-                        for m_ in range(4)
-                    ]
-                    rp_buf = [
-                        _uniform(
-                            fx.Int32(
-                                bo.buffer_load(
-                                    r_rp,
-                                    ((req * ring + psc % ring) * 3 + a) * 2,
-                                    vec_width=1,
-                                    dtype=T.i32,
-                                )
-                            )
-                        )
-                        for a in range(3)
-                    ]
+                    rmem, rp_buf = ring_rope_loads(layer, req, ps)
                     passes.append((rmem, rp_buf))
                 return rtt0, passes
 
@@ -3852,7 +3782,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                             gf0,
                             bc0,
                             kb0,
-                            None if pre is None else pre[1],
+                            pre[1],
                         )
                     else:
                         NW = 256 * NT
@@ -4422,11 +4352,11 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                     _ = yield [fx.Int32(0)]
 
             def stage_qsa_tail(layer):
-                """The tail chunk of token t (part slot t * ATT_TASKS + 32) on CTA tail_base + t: it needs only q and
-                kvnew / the KV cache (prep), not the selection, so it runs while scores and select run elsewhere.
-                It comes after the scores / select stages in program order (right before the attention): on the CTAs
-                they leave idle it still starts right after the prep, and on a CTA that also has a scores tile (a
-                context past ~8k widens the scores) it no longer delays that tile."""
+                """The tail chunk of token t (part slot t * ATT_TASKS + 32) on CTA tail_base + t (QH.tail + t in the
+                hoisted order): it needs only q and kvnew / the KV cache (prep), not the selection, so it runs while
+                scores and select run elsewhere. It comes after the scores / select stages in program order (right
+                before the attention): on the CTAs they leave idle it still starts right after the prep, and on a CTA
+                that also has a scores tile (a context past ~8k widens the scores) it no longer delays that tile."""
                 tt = placed(LY.tail_base(R, NT) if QH is None else QH.tail)
                 if tt < NT:
                     attn_task(
@@ -5245,165 +5175,44 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                     tid = fresh(tid0)
                     lane = tid % 64
                     wave = tid // 64
-                if const_expr(kind == "qsa" and QH is None and not QI_INLINE):
-                    stage_qsa_proj(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_prep(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_scores(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_select(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_merge_select(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    # after the selection stages, so a CTA's scores / select tasks never wait for its tail task
-                    stage_qsa_tail(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_attn(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_merge(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                if const_expr(kind == "qsa" and QH is None and QI_INLINE):
-                    # inline index prep: the scores CTAs compute qi / the batch's compressed keys; the ring / rope-position /
-                    # compressed-key stores after the selection (qsa_idx_writes)
-                    stage_qsa_proj(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_prep(li, "qk")
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_tail(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_scores(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_select(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_merge_select(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_attn(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_prep(li, "writes")
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_merge(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                if const_expr(kind == "qsa" and QH is not None and not QI_INLINE):
-                    # index-chain hoist: KV / index tiles, the index chain on the chain CTAs, then the q|gate tiles,
-                    # the q / KV prep and the tail chunk (every poll waits on an earlier stage of this sequence)
-                    stage_qsa_proj(li, "r0")
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_prep(li, "idx")
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_scores(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_select(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_merge_select(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_proj(li, "r123")
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_prep(li, "qk")
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_tail(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_attn(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_merge(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                if const_expr(kind == "qsa" and QH is not None and QI_INLINE):
-                    # index-chain hoist + inline index prep (the scores' first-level loads ahead of round 0)
-                    qpre = scores_pre(li)
-                    stage_qsa_proj(li, "r0")
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_scores(li, qpre)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_select(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_merge_select(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_proj(li, "r123")
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_prep(li, "qk")
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_tail(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_attn(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_prep(li, "writes")
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
-                    stage_qsa_merge(li)
-                    tid = fresh(tid0)
-                    lane = tid % 64
-                    wave = tid // 64
+                if const_expr(kind == "qsa"):
+                    # (stage, args) in program order; every poll waits on an earlier stage of this sequence
+                    if const_expr(QH is not None):
+                        # index-chain hoist (always with the inline index prep): qsa_proj round 0 (KV / index
+                        # tiles), the index chain on the chain CTAs, then the q|gate tiles, the q / KV prep, the
+                        # tail, the attention, and the index-key stores after every read of them; the scores'
+                        # first-level loads are issued ahead of round 0
+                        qpre = scores_pre(li)
+                        qsa_order = [
+                            (stage_qsa_proj, "r0"),
+                            (stage_qsa_scores, qpre),
+                            (stage_qsa_select,),
+                            (stage_qsa_merge_select,),
+                            (stage_qsa_proj, "r123"),
+                            (stage_qsa_prep, "qk"),
+                            (stage_qsa_tail,),
+                            (stage_qsa_attn,),
+                            (stage_qsa_prep, "writes"),
+                            (stage_qsa_merge,),
+                        ]
+                    else:
+                        # the tail after the selection stages, so a CTA's scores / select tasks never wait for its
+                        # tail task
+                        qsa_order = [
+                            (stage_qsa_proj,),
+                            (stage_qsa_prep,),
+                            (stage_qsa_scores,),
+                            (stage_qsa_select,),
+                            (stage_qsa_merge_select,),
+                            (stage_qsa_tail,),
+                            (stage_qsa_attn,),
+                            (stage_qsa_merge,),
+                        ]
+                    for si in range_constexpr(len(qsa_order)):
+                        qsa_order[si][0](li, *qsa_order[si][1:])
+                        tid = fresh(tid0)
+                        lane = tid % 64
+                        wave = tid // 64
                 stage_out_proj(li, src, kind)
                 tid = fresh(tid0)
                 lane = tid % 64
