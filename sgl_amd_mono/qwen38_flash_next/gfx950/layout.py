@@ -13,6 +13,7 @@ from sgl_amd_mono.common.plan import BLOCKS, THREADS, WAVES, padded
 from .config import (
     GDN_HV,
     GDN_QKVZ,
+    HC,
     HC_DIM,
     HC_LOWRANK,
     HIDDEN,
@@ -142,6 +143,30 @@ PREP_IDX_CTA0 = 26
 # a stage leaves idle issue the next stage's weights while it runs (every CTA still
 # walks the stages in order: deadlock-free, outputs unchanged).
 MIXA_BASE = DN_RG  # mix-a down past the MoE combine's CTAs [0, 160)
+# branch-aligned mixer K split: one K slice per HC branch (84 down tasks), and a
+# placement shift so the down tasks end where the previous stage's CTAs start (both
+# mixers follow a 160-CTA stage: the MoE combine, out_proj) and the up tasks run on
+# exactly those CTAs. The gate tile publishes rstd [T][4] in the injp slice
+# MIX_RSTD_SLICE, past the branch split's 4 slices.
+MIX_BRANCH_KSPLIT = (
+    HC  # a K slice is one branch's HIDDEN inputs: rstd per (row, branch)
+)
+assert HC_DIM // MIX_BRANCH_KSPLIT == HIDDEN
+MIX_BRANCH_DOWN_TASKS = MIX_DOWN_RG * MIX_BRANCH_KSPLIT  # 84
+assert OUT_RG == DN_RG
+MIX_SHIFT = (BLOCKS - DN_RG - MIX_BRANCH_DOWN_TASKS) % BLOCKS  # 12
+MIX_RSTD_SLICE = MIX_KSPLIT - 1
+assert MIX_BRANCH_KSPLIT <= MIX_RSTD_SLICE
+
+
+def mix_down_tasks(branch):
+    """Down tasks of a mix (branch: the branch-aligned K split)."""
+    return MIX_BRANCH_DOWN_TASKS if branch else MIX_DOWN_TASKS
+
+
+def mix_shift(branch):
+    """Placement shift of a mix's down tasks past its base."""
+    return MIX_SHIFT if branch else 0
 
 
 def op_base(kind, T):
@@ -157,9 +182,11 @@ def mixm_base(kind, T):
     return (op_base(kind, T) + OUT_RG) % 256
 
 
-def router_base(kind, T):
-    """router base: past the mix-m up tasks."""
-    return (mixm_base(kind, T) + MIX_DOWN_TASKS + MIX_UP_TASKS) % 256
+def router_base(kind, T, branch):
+    """router base: past the mix-m up tasks (branch: the branch-aligned K split's
+    shifted down tasks)."""
+    down = mix_shift(branch) + mix_down_tasks(branch)
+    return (mixm_base(kind, T) + down + MIX_UP_TASKS) % 256
 
 
 # QSA prep tasks start at CTA PREP_BASE (past the CTAs [0, 104) with a 4th qsa_proj
