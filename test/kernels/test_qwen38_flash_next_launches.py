@@ -4,7 +4,7 @@ SGLang's post-load gfx950 layouts (no checkpoint): 12 layers (launches [0], [1-3
 with the PLE, [4-7], [8-11] with the final mixer) and the MTP head, on pools of
 SGLang's shapes with random state, with an 8-slot and SGLang's 4-slot index-key
 ring (``RINGS``). Verify steps (prelude, PLE, middle, final-mixer
-launches, MRoPE positions) and MTP draft extend and decode steps of 1, 2 and 8
+launches, MRoPE positions) and MTP draft extend and decode steps of 1, 2, 4 and 8
 requests (1 and 2 also deep in a long context), verify steps also of 7 + 1 pad
 requests. Every step leaves the error words zero and its outputs
 finite, writes only its own pool rows (a pad request: KV slot 0, request slot 0's
@@ -55,7 +55,7 @@ RINGS = (8, 4)
 KINDS = ["qsa" if i % 4 == 3 else "gdn" for i in range(12)]
 EOS, VOCAB = 248044, 248320
 L, MAX_R = 4, 8  # verify rows a request (3 draft steps + 1), requests
-REQUESTS = (1, 2, 8)  # 7 + 1 pad builds the launches of 8
+REQUESTS = (1, 2, 4, 8)  # 7 + 1 pad builds the launches of 8
 # request r's context: every context % 4, past one 8192-block index segment, and a
 # step crossing the first segment boundary
 CONTEXTS = (60, 1203, 9000, 70001, 32766, 2048, 140003, 60)
@@ -589,8 +589,8 @@ def _check_moe(runner, key, tag: int, blocks: list) -> None:
 
 @pytest.mark.parametrize(
     "requests,pads,first",
-    [(1, 0, 0), (2, 0, 0), (8, 0, 0), (7, 1, 0), (1, 0, 6), (2, 0, 3)],
-    ids=["R=1", "R=2", "R=8", "R=7+1 pad", "R=1 ctx 140003", "R=2 ctx 70001"],
+    [(1, 0, 0), (2, 0, 0), (4, 0, 0), (8, 0, 0), (7, 1, 0), (1, 0, 6), (2, 0, 3)],
+    ids=["R=1", "R=2", "R=4", "R=8", "R=7+1 pad", "R=1 ctx 140003", "R=2 ctx 70001"],
 )
 def test_verify_step(target, requests, pads, first):
     b = step_batch(requests, seed=requests, pads=pads, first=first)
@@ -609,9 +609,9 @@ def test_verify_step(target, requests, pads, first):
 @pytest.mark.parametrize("rows", [L, 1], ids=["extend", "decode"])
 @pytest.mark.parametrize(
     "requests,first",
-    [(1, 0), (2, 0), (8, 0), (1, 1), (1, 6), (2, 3)],
+    [(1, 0), (2, 0), (4, 0), (8, 0), (1, 1), (1, 6), (2, 3)],
     # a decode at 1203 / 140003 completes an index-key group (the hoisted draft's inline compression)
-    ids=["R=1", "R=2", "R=8", "R=1 ctx 1203", "R=1 ctx 140003", "R=2 ctx 70001"],
+    ids=["R=1", "R=2", "R=4", "R=8", "R=1 ctx 1203", "R=1 ctx 140003", "R=2 ctx 70001"],
 )
 def test_draft_step(draft, requests, first, rows):
     b = step_batch(requests, rows, seed=10 + requests, first=first)

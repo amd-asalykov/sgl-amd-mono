@@ -57,7 +57,10 @@ weight serves the whole batch.
 
 **Attention-side HC mixer** (`stage_mix`, bf16 MFMA): RMS norm of the 4 branches, the low-rank (320) down projection
 with SiLU, the up projection and sigmoid gates, the gated mean of the branches -> block input `x[t]` (2560), plus the
-combine-gate partials.
+combine-gate partials. The down GEMV is split over 10 K slices of 1024; with 4, 8 or 16 rows (`MIX_BRANCH`, also in
+the MTP draft) over 4 slices, one per branch, so a down CTA reduces its own rows' rstd and applies it to the GEMV
+output instead of waiting for the residual stream's sum-of-squares partials. That rounds the normalized input as
+`bf16(h * (1 + w))` before the GEMV, so these widths are not bitwise the 10-slice split.
 
 **GDN layer** (linear attention):
 
@@ -253,7 +256,7 @@ a warmup builds are the ones its graph capture finds.
   shuffles and that the layout constants match SGLang's AITER MoE weight sizes.
 - **Kernel test** (`test/kernels/test_qwen38_flash_next_launches.py`, one gfx950 GPU, no checkpoint: 12 layers and an
   MTP head of random weights in SGLang's post-load layouts): every launch kind (prelude, PLE, middle, final mixer, MTP
-  draft extend and decode) at 1, 2 and 8 requests (1 and 2 also deep in a long context, where the hoisted index
+  draft extend and decode) at 1, 2, 4 and 8 requests (1 and 2 also deep in a long context, where the hoisted index
   chain's scores spill past its CTAs) and 7 padded to 8, verify steps on MRoPE positions, each on an 8-slot and on
   SGLang's 4-slot index-key ring. Each step leaves
   the error words zero, writes only its own pool rows, also from a CUDA graph, which replays an unpadded step bitwise
