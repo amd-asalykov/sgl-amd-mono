@@ -28,6 +28,7 @@ GPU: gfx950 (MI355X), TP 1 only. Weights: the Quark checkpoint `amd/Qwen3.8-Flas
 | `gfx950/weights.py` | the layer views of SGLang's params and what the kernel assumes of them |
 | `gfx950/packing.py` | the bf16 tile packing and the pointer-table rows |
 | `gfx950/runner.py` | the buffers, pointer tables and launch sequence (`VerifyRunner`, `DraftRunner`) |
+| `gfx950/draft_head.py` | the MTP draft's FP8 lm_head copy and its GEMV (Triton) |
 
 ## 2. The target verify step
 
@@ -213,7 +214,13 @@ One launch per draft step, same grid and mechanisms:
 1. Input fusion (`stage_mtp_fusion`): `fc_embedding(norm(embed(token)))` broadcast to the 4 branches plus
    `fc_hidden(norm(target residual streams))` per branch.
 2. The draft's QSA layer and its MoE (same stages as above).
-3. The draft's HC mixer; SGLang's logits processor samples the next draft token.
+3. The draft's HC mixer; SGLang's logits processor samples the next draft token, from an FP8 copy of the lm_head
+   (`gfx950/draft_head.py`, W8A16, a scale a vocab row, +0.64 GB): the draft's logits only pick its proposals, so
+   only the acceptance sees it; the target verifies with the bf16 lm_head. `SGLANG_AMD_MONO_QWEN38_DRAFT_HEAD_FP8`
+   set to anything but `1` keeps the bf16 lm_head. The copy is made when SGLang hands the draft the target's lm_head,
+   after the KV pools are sized; it fits because SGLang first frees the draft's own bf16 lm_head (1.27 GB). An eager
+   draft step requantizes it, into the same buffers, when the lm_head weight was replaced or written in place; graph
+   replays do not check, so a weight update reaches the draft's head at the next eager draft step.
 
 Extend runs R x 4 rows, each decode step R x 1. Monokernel API 1 routes a draft model by the target's verify key,
 which the draft never runs, so `draft.py` installs a wrapper in front of the draft model's forward at build. It
@@ -264,7 +271,8 @@ a warmup builds are the ones its graph capture finds.
   bitwise a torch reference's; every MoE block matches an f32 router and an a16w4 torch MoE; every compressed index key
   a step writes matches a torch reference (RoPE at its group's first position), and every RoPE row it writes
   holds its token's position.
-  The GDN and QSA layers are covered by check mode.
+  The GDN and QSA layers are covered by check mode. `test/kernels/qwen38_flash_next/test_draft_head.py`: the FP8
+  draft head's GEMV against a torch reference, and its copy following the model's lm_head.
 - **Check mode** (`SGLANG_AMD_MONO_CHECK=1`): at build, the weights the launches read of layers 0, 1 and 3 (and
   experts 0, 255, 511 and the shared expert) are compared exactly against the checkpoint's safetensors. Then
   every eager routed verify step first runs SGLang's forward on the same inputs (restoring the committed GDN and PLE
