@@ -196,68 +196,50 @@ class _DraftHead:
     """The lm_head a launched draft step passes SGLang's logits processor: an e4m3
     copy of the model's lm_head with a scale a vocab row (see the module
     docstring). It writes fp32 logits, into the step's logits buffer when the
-    shapes match (the processor then returns them as they are)."""
+    shapes match (the processor then returns them as they are).
+
+    The copy is made when SGLang hands the draft the target's lm_head (``refresh``,
+    from ``_refresh_head_on_share``, before the draft's graphs are captured). Like
+    the draft's other packed weights it does not follow a later update of the
+    lm_head weight; a stale copy would only lower the acceptance. If the copy does
+    not fit in memory, the draft keeps the bf16 lm_head."""
 
     def __init__(self, lm):
         self.lm = lm
         self.quant_method = _Fp8HeadMethod()
         self.weight = self.scale = None
-        self.source = None
         self.out = None
-        self.warned = False
-
-    @staticmethod
-    def _key(w):
-        # _version counts in-place writes (an update copied into the same parameter)
-        return (w.data_ptr(), w._version, tuple(w.shape), w.dtype, w.device)
 
     def refresh(self) -> None:
-        """(Re)quantize the model's current lm_head weight if it changed."""
+        """Quantize the model's current lm_head weight (no copy if it is not a bf16
+        matrix, or if the copy does not fit: the draft then runs the bf16 lm_head)."""
         import torch
 
         from sgl_amd_mono.qwen38_flash_next.gfx950 import draft_head
 
+        self.weight = self.scale = None
         w = getattr(self.lm.lm_head, "weight", None)
         if w is None or w.dtype != torch.bfloat16 or w.dim() != 2:
-            self.weight = self.scale = self.source = None
             return
-        key = self._key(w)
-        if key == self.source:
+        size_gb = (w.numel() + 4 * w.shape[0]) / 1e9
+        try:
+            with torch.no_grad():
+                self.weight, self.scale = draft_head.quantize_rows(w.detach())
+        except torch.OutOfMemoryError:
+            self.weight = self.scale = None
+            torch.cuda.empty_cache()
+            logger.warning(
+                "monokernel qwen38_flash_next MTP draft: no GPU memory for the FP8 "
+                "lm_head copy (%.2f GB); the draft keeps the bf16 lm_head",
+                size_gb,
+            )
             return
-        with torch.no_grad():
-            q, s = draft_head.quantize_rows(w.detach())
-            if self.weight is not None and self.weight.shape == q.shape:
-                # into the buffers captured draft graphs read, so they replay the new copy
-                self.weight.copy_(q)
-                self.scale.copy_(s)
-            else:
-                self.weight, self.scale = q, s
-        self.source = key
         logger.info(
             "monokernel qwen38_flash_next MTP draft: FP8 lm_head copy %s (%.2f GB) "
             "for the draft's proposals; the target verifies with the bf16 lm_head",
             tuple(self.weight.shape),
-            (self.weight.numel() + 4 * self.scale.numel()) / 1e9,
+            size_gb,
         )
-
-    def current(self) -> bool:
-        """Whether the copy is the model's current lm_head; refreshes it outside
-        graph capture, else (a capture with a stale copy) the step uses bf16."""
-        import torch
-
-        w = getattr(self.lm.lm_head, "weight", None)
-        if w is not None and self.source == self._key(w):
-            return True
-        if not torch.cuda.is_current_stream_capturing():
-            self.refresh()
-            return self.weight is not None
-        if not self.warned:
-            self.warned = True
-            logger.warning(
-                "monokernel qwen38_flash_next MTP draft: lm_head changed before a "
-                "graph capture without a refresh; this graph runs the bf16 lm_head"
-            )
-        return False
 
     def project(self, x):
         # out: the step's logits buffer, set by the draft forward right before the logits processor, whose
@@ -357,8 +339,10 @@ class _Draft:
             logger.info("monokernel qwen38_flash_next MTP draft runs %s", key)
         x, hc = self.runner.launch(fb, fb.spec_info.hidden_states)
         head = lm.lm_head
-        if self.head is not None and self.head.current():
+        if self.head is not None and self.head.weight is not None:
             head = self.head
+            # the step's logits buffer, for _DraftHead.project to write the logits into: SGLang's
+            # _compute_lm_head calls the quant method without its out= buffer
             head.out = getattr(fb, "next_token_logits_buffer", None)
         out = lm.logits_processor(input_ids, x, head, fb)
         lm._set_hc_logits_hidden_states(out, hc, fb)
