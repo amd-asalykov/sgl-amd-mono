@@ -148,9 +148,8 @@ MIXA_BASE = DN_RG  # mix-a down past the MoE combine's CTAs [0, 160)
 # mixers follow a 160-CTA stage: the MoE combine, out_proj) and the up tasks run on
 # exactly those CTAs. The gate tile publishes rstd [T][4] in the injp slice
 # MIX_RSTD_SLICE, past the branch split's 4 slices.
-MIX_BRANCH_KSPLIT = (
-    HC  # a K slice is one branch's HIDDEN inputs: rstd per (row, branch)
-)
+# a K slice is one branch's HIDDEN inputs: rstd per (row, branch)
+MIX_BRANCH_KSPLIT = HC
 assert HC_DIM // MIX_BRANCH_KSPLIT == HIDDEN
 MIX_BRANCH_DOWN_TASKS = MIX_DOWN_RG * MIX_BRANCH_KSPLIT  # 84
 assert OUT_RG == DN_RG
