@@ -1047,11 +1047,12 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                 # BR at T = 16 (20 quads a thread): rounds of MIX_BR_ROUND quads, the norm weights loaded with their
                 # round (one batch of 20 spilled VGPRs)
                 MIX_BR_ROUND = 5
-                BRQ = NIQ if NIQ <= 2 * MIX_BR_ROUND else MIX_BR_ROUND
+                BRQ = MIX_BR_ROUND if NT == 16 else NIQ
+                assert not BR or NT == 16 or NIQ <= 2 * MIX_BR_ROUND
                 # BR: no rstd before the GEMV. The down CTA holds its whole branch: the sum of squares of each row's
                 # branch, reduced over the CTA (fixed order), scales the GEMV output (rstd is a per-(t, branch) scalar
                 # and the GEMV linear); only down CTAs read H (below)
-                if const_expr(not BR and src[0] == "embed"):
+                if const_expr(src[0] == "embed"):  # never BR (mix_branch)
                     embed_rstd(src)
                     hvs = h_quads(src, [(t, k0 // 4 + j) for t, j in hitems])
                 elif const_expr(not BR):
@@ -1429,17 +1430,19 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                                 _rsrc(h_out),
                                 t * (HC_DIM // 2) + row // 2,
                             )
-                        ss = o0 * o0 + o1 * o1
-                        for off in (4, 2, 1):
-                            ss = _xred(ss, off, lambda a, c: a + c)
-                        if p == 0:
-                            put(dst_ssq, (t * 4 + b) * LY.NPART + rg, ss)
-                            if const_expr(out_global):
-                                bo.buffer_store(
-                                    ss.bitcast(fx.Int32),
-                                    _rsrc(ptr(GI, LY.G_HOUT_SSQ)),
-                                    (t * 4 + b) * LY.NPART + rg,
-                                )
+                        if const_expr(not MIX_BRANCH):
+                            # (MIX_BRANCH: every mixer reduces its own branch's sum of squares)
+                            ss = o0 * o0 + o1 * o1
+                            for off in (4, 2, 1):
+                                ss = _xred(ss, off, lambda a, c: a + c)
+                            if p == 0:
+                                put(dst_ssq, (t * 4 + b) * LY.NPART + rg, ss)
+                                if const_expr(out_global):
+                                    bo.buffer_store(
+                                        ss.bitcast(fx.Int32),
+                                        _rsrc(ptr(GI, LY.G_HOUT_SSQ)),
+                                        (t * 4 + b) * LY.NPART + rg,
+                                    )
 
             # ---- K = 2560 activation GEMMs (+ the GDN input projection)
             def act_gemm(stage_phase, r_w, NTI, rg_of, emit):
@@ -4791,21 +4794,24 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                         put_bf(
                             mb(layer, "ple_h"), t * (HC_DIM // 2) + c0 // 2 + p, a, b
                         )
-                # sum-of-squares partial of this CTA's 40 channels (one branch) per token
-                if wave == 0:
-                    for t in range_constexpr(NT):
-                        v = (lane < LY.PLE_CH_PER_CTA).select(
-                            lds_ld(xs, PH + t * 40 + fx.min(lane, 39)), fx.Float32(0.0)
-                        )
-                        ss = wave_sum(v * v)
-                        if lane == 0:
-                            br = c0 // HIDDEN
-                            put(
-                                mb(layer, "ple_ssq"),
-                                (t * 4 + br) * LY.PLE_PARTS
-                                + (c0 % HIDDEN) // LY.PLE_CH_PER_CTA,
-                                ss,
+                # sum-of-squares partial of this CTA's 40 channels (one branch) per token (not MIX_BRANCH: the mixer
+                # reduces its own)
+                if const_expr(not MIX_BRANCH):
+                    if wave == 0:
+                        for t in range_constexpr(NT):
+                            v = (lane < LY.PLE_CH_PER_CTA).select(
+                                lds_ld(xs, PH + t * 40 + fx.min(lane, 39)),
+                                fx.Float32(0.0),
                             )
+                            ss = wave_sum(v * v)
+                            if lane == 0:
+                                br = c0 // HIDDEN
+                                put(
+                                    mb(layer, "ple_ssq"),
+                                    (t * 4 + br) * LY.PLE_PARTS
+                                    + (c0 % HIDDEN) // LY.PLE_CH_PER_CTA,
+                                    ss,
+                                )
                 gpu.barrier()
 
             # ---- verify prelude (embeddings + n-gram history)
@@ -5169,11 +5175,17 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                                 o[0],
                                 o[1],
                             )
-                            ss = o[0] * o[0] + o[1] * o[1]
-                            for off in (4, 2, 1):
-                                ss = _xred(ss, off, lambda a, c: a + c)
-                            if p == 0:
-                                put(mb(0, "mtp_ssq"), (t * 4 + b) * LY.NPART + rg, ss)
+                            if const_expr(not MIX_BRANCH):
+                                # (MIX_BRANCH: the mixer reduces its own branch's sum of squares)
+                                ss = o[0] * o[0] + o[1] * o[1]
+                                for off in (4, 2, 1):
+                                    ss = _xred(ss, off, lambda a, c: a + c)
+                                if p == 0:
+                                    put(
+                                        mb(0, "mtp_ssq"),
+                                        (t * 4 + b) * LY.NPART + rg,
+                                        ss,
+                                    )
                 gpu.barrier()
 
             # ---- layer program
@@ -5387,7 +5399,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                     LY.P_HCA_DOWN,
                     LY.P_HCA_UP,
                     x_out=ptr(GI, LY.G_FIN_OUT),
-                    base=LY.MIXA_BASE,
+                    base=LY.MIXA_BASE + LY.mix_shift(mix_branch(src)),
                 )
 
     @flyc.jit

@@ -59,8 +59,10 @@ weight serves the whole batch.
 with SiLU, the up projection and sigmoid gates, the gated mean of the branches -> block input `x[t]` (2560), plus the
 combine-gate partials. The down GEMV is split over 10 K slices of 1024; with 4, 8 or 16 rows (`MIX_BRANCH`, also in
 the MTP draft) over 4 slices, one per branch, so a down CTA reduces its own rows' rstd and applies it to the GEMV
-output instead of waiting for the residual stream's sum-of-squares partials. That rounds the normalized input as
-`bf16(h * (1 + w))` before the GEMV, so these widths are not bitwise the 10-slice split.
+output instead of waiting for the residual stream's sum-of-squares partials (no stage publishes them at these widths).
+That rounds the normalized input as `bf16(h * (1 + w))` before the GEMV, so these widths are not bitwise the 10-slice
+split. Their down tasks are shifted to end where the previous 160-CTA stage starts (MoE combine, out_proj), so the up
+tasks run on its CTAs: mix-a, mix-m and the final mixer.
 
 **GDN layer** (linear attention):
 
@@ -236,7 +238,8 @@ a warmup builds are the ones its graph capture finds.
 - **Runner** (`gfx950/runner.py`): builds per-step pointer tables (one row per layer: weights, pools, verify
   scratch; one global row: positions, KV locations, `seq_lens`, `req_to_token`, RoPE table, mamba slot map, ...),
   cached by the addresses they hold so graph replays reuse them. `VerifyRunner.launch` issues the 13 launches with
-  the residual streams (and their sum-of-squares partials) ping-ponging between two buffers, then advances the epoch.
+  the residual streams (and, outside `MIX_BRANCH`, their sum-of-squares partials) ping-ponging between two buffers,
+  then advances the epoch.
 - **Build keys** (`gfx950/config.MonoBuild`): the cache strides (`req_to_token`, the verify scratch, the MRoPE
   position stride), the mamba slot map's width and the SSM state dtype (f32, or bf16 with
   `SGLANG_MAMBA_SSM_DTYPE=bfloat16`) are compile-time constants. The pools do not exist at build, so each batch
