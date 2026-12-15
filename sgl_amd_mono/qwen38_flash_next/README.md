@@ -217,12 +217,16 @@ One launch per draft step, same grid and mechanisms:
    `fc_hidden(norm(target residual streams))` per branch.
 2. The draft's QSA layer and its MoE (same stages as above).
 3. The draft's HC mixer; SGLang's logits processor samples the next draft token, from an FP8 copy of the lm_head
-   (`gfx950/draft_head.py`, W8A16, a scale a vocab row, +0.64 GB): the draft's logits only pick its proposals, so
-   only the acceptance sees it; the target verifies with the bf16 lm_head. `SGLANG_AMD_MONO_QWEN38_DRAFT_HEAD_FP8`
+   (`gfx950/draft_head.py`, W8A16, a scale a vocab row, +0.64 GB): the draft's logits pick its proposals and the
+   target verifies them with the bf16 lm_head, so the copy acts through the proposals, mainly the acceptance (the
+   verify's execution shapes follow what is accepted, so output tokens are not guaranteed identical to the bf16
+   draft's). `SGLANG_AMD_MONO_QWEN38_DRAFT_HEAD_FP8`
    set to anything but `1` keeps the bf16 lm_head. The copy is made when SGLang hands the draft the target's lm_head,
    after the KV pools are sized; it fits because SGLang first frees the draft's own bf16 lm_head (1.27 GB), and if it
    still does not fit the draft keeps the bf16 lm_head (logged). Like the draft's other packed weights, the copy does
-   not follow a later update of the lm_head weight (a stale copy only lowers the acceptance).
+   not follow a later update of the lm_head weight (a stale copy only lowers the acceptance). SGLang shares the
+   lm_head only before the draft's graphs are captured, which read the copy by address; a share after a capture
+   raises.
 
 Extend runs R x 4 rows, each decode step R x 1. Monokernel API 1 routes a draft model by the target's verify key,
 which the draft never runs, so `draft.py` installs a wrapper in front of the draft model's forward at build. It

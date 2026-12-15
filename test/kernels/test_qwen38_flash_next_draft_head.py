@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The FP8 draft lm_head: the W8A16 GEMV against its dequantized fp32 reference, and
-the draft's copy, made when SGLang hands the draft the target's lm_head (the bf16
-lm_head when the copy does not fit)."""
+"""The FP8 draft lm_head: the W8A16 GEMV against its dequantized fp32 reference; the
+draft's copy, made when SGLang hands the draft the target's lm_head (the bf16 lm_head
+when the copy does not fit, an error for a share after a graph capture); and the head
+through SGLang's real LogitsProcessor (its quant-method dispatch, the logits written
+into the step's buffer and returned as they are)."""
 
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 import torch
@@ -73,3 +76,72 @@ def test_draft_head_keeps_the_bf16_lm_head_without_memory(monkeypatch, caplog):
     # no copy: the draft step uses the bf16 lm_head
     assert head.weight is None and head.scale is None
     assert "keeps the bf16 lm_head" in caplog.text
+
+
+def test_logits_processor_runs_the_fp8_head_into_the_step_buffer():
+    from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+    from sglang.test.test_utils import published_topology
+
+    from sgl_amd_mono.qwen38_flash_next import draft as draft_mod
+    from sgl_amd_mono.qwen38_flash_next.gfx950 import draft_head
+
+    vocab, rows = 4096, 3
+    w = _weight(3, vocab)
+    head = draft_mod._DraftHead(SimpleNamespace(lm_head=SimpleNamespace(weight=w)))
+    head.refresh()
+    x = torch.randn(rows, 2560, device="cuda").bfloat16()
+    buf = torch.empty(rows, vocab, device="cuda", dtype=torch.float32)
+    q, s = draft_head.quantize_rows(w)
+    ref = x.float() @ (q.float() * s[:, None]).t()
+    apply = draft_mod._Fp8HeadMethod.apply
+    with (
+        published_topology(),
+        mock.patch.object(
+            draft_mod._Fp8HeadMethod, "apply", autospec=True, side_effect=apply
+        ) as spy,
+    ):
+        processor = LogitsProcessor(SimpleNamespace(vocab_size=vocab))
+        meta = LogitsMetadata(
+            forward_mode=ForwardMode.DECODE, next_token_logits_buffer=buf
+        )
+        head.out = buf  # as _Draft.step hands it over
+        out = processor(
+            torch.zeros(rows, dtype=torch.long, device="cuda"), x, head, meta
+        )
+    assert spy.call_count == 1  # SGLang dispatched to the FP8 head's quant method
+    assert out.next_token_logits is buf  # written into the step's buffer, no copy
+    torch.testing.assert_close(out.next_token_logits, ref, atol=2e-3, rtol=2e-3)
+
+
+def test_a_draft_step_in_capture_pins_the_copy():
+    from sgl_amd_mono.qwen38_flash_next import draft as draft_mod
+
+    lm = SimpleNamespace(
+        lm_head=SimpleNamespace(weight=_weight(0)),
+        logits_processor=lambda input_ids, x, head, fb: head,
+        _set_hc_logits_hidden_states=lambda out, hc, fb: None,
+    )
+    fb = SimpleNamespace(
+        forward_mode=SimpleNamespace(name="DECODE"),
+        batch_size=1,
+        spec_info=SimpleNamespace(hidden_states=None),
+        next_token_logits_buffer=None,
+    )
+    draft = draft_mod._Draft.__new__(draft_mod._Draft)
+    draft.lm, draft.seen = lm, set()
+    draft.runner = SimpleNamespace(launch=lambda fb, h: (None, None))
+    draft.head = draft_mod._DraftHead(lm)
+    draft.head.refresh()
+    q0, s0 = draft.head.weight, draft.head.scale
+    ids = torch.zeros(1, dtype=torch.long)
+    assert draft.step(ids, fb) is draft.head and not draft.head.captured  # eager
+    with mock.patch.object(
+        torch.cuda, "is_current_stream_capturing", return_value=True
+    ):
+        draft.step(ids, fb)  # as the draft's graph capture runs it
+    assert draft.head.captured
+    # a share after the capture would free the tensors the graph reads: refused
+    with pytest.raises(RuntimeError, match="after the draft's graphs were captured"):
+        draft.head.refresh()
+    assert draft.head.weight is q0 and draft.head.scale is s0

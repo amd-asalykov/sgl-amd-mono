@@ -243,6 +243,8 @@ class _DraftHead:
         self.quant_method = _Fp8HeadMethod()
         self.weight = self.scale = None
         self.out = None
+        # a captured draft graph reads weight / scale by address
+        self.captured = False
 
     def refresh(self) -> None:
         """Quantize the model's current lm_head weight (no copy if it is not a bf16
@@ -251,6 +253,14 @@ class _DraftHead:
 
         from sgl_amd_mono.qwen38_flash_next.gfx950 import draft_head
 
+        if self.captured:
+            # replacing the copy would leave the captured graphs reading freed memory
+            raise RuntimeError(
+                "monokernel qwen38_flash_next MTP draft: SGLang shared the lm_head "
+                "after the draft's graphs were captured with the FP8 copy; the copy "
+                "can only be made before capture (set "
+                f"{DRAFT_HEAD_FP8_ENV}=0 to keep the bf16 lm_head)"
+            )
         self.weight = self.scale = None
         w = getattr(self.lm.lm_head, "weight", None)
         if w is None or w.dtype != torch.bfloat16 or w.dim() != 2:
@@ -366,6 +376,8 @@ class _Draft:
 
     def step(self, input_ids, forward_batch):
         """``Qwen4ExpForCausalLMMTP.forward`` for a step the launch takes."""
+        import torch
+
         lm, fb = self.lm, forward_batch
         key = (fb.forward_mode.name, int(fb.batch_size), int(input_ids.numel()))
         if key not in self.seen:
@@ -378,6 +390,8 @@ class _Draft:
             # the step's logits buffer, for _DraftHead.project to write the logits into: SGLang's
             # _compute_lm_head calls the quant method without its out= buffer
             head.out = getattr(fb, "next_token_logits_buffer", None)
+            if torch.cuda.is_current_stream_capturing():
+                head.captured = True
         out = lm.logits_processor(input_ids, x, head, fb)
         lm._set_hc_logits_hidden_states(out, hc, fb)
         return out
@@ -432,7 +446,11 @@ class _Standard:
 
 def _refresh_head_on_share(model, draft: _Draft) -> None:
     """Requantize the FP8 draft head after SGLang hands the draft the target's
-    lm_head (after the build, before the draft's graphs are captured)."""
+    lm_head. SGLang calls both methods only at startup, before the draft's graphs
+    are captured (``EAGLEWorkerV2._share_target_embed_and_head``, from its
+    ``alloc_memory_pool`` or, with embedding replication, its constructor; the
+    scheduler captures the graphs after both). ``_DraftHead.refresh`` raises on a
+    share after a capture, whose graphs read the copy by address."""
     if draft.head is None:
         return
     for name in ("set_embed_and_head", "set_lm_head_from_target"):
