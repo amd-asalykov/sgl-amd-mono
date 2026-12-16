@@ -486,8 +486,16 @@ def _pairs_raw_f32(runtime, name: str, n: int) -> torch.Tensor:
 def launch_o_proj(op, S: int) -> torch.Tensor:
     """A launch's o_proj output, f32 [S, HIDDEN]: every rank's bf16 partial in its
     symmetric buffer (the slot of this launch's parity), summed in rank order as the
-    launch sums them. Read before the step advances."""
+    launch sums them. Through owner ranks only a 32-column tile's owner holds its
+    partials: each rank sums the tiles it owns and the TP group adds them up. Read
+    before the step advances."""
+    from sglang.srt.distributed.communication_op import (
+        tensor_model_parallel_all_reduce,
+    )
+
     from sgl_amd_mono.glm53.gfx950.config import HIDDEN
+    from sgl_amd_mono.glm53.gfx950.layout import peer_two_shot
+    from sgl_amd_mono.glm53.gfx950.tiles import ROW_TILE
 
     rt = op.rt
     slot = (int(rt.epoch[0]) * rt.key.launches_per_step + op.layer) & 1
@@ -498,6 +506,10 @@ def launch_o_proj(op, S: int) -> torch.Tensor:
     total = torch.zeros(S, HIDDEN, device=parts.device)
     for part in parts[:, :S].float():
         total += part
+    if peer_two_shot(rt.width, rt.key.tp):
+        tile = torch.arange(HIDDEN, device=total.device) // ROW_TILE
+        total = torch.where(tile % rt.key.tp == rt.rank, total, 0.0)
+        total = tensor_model_parallel_all_reduce(total.contiguous())
     return total
 
 
@@ -508,7 +520,8 @@ def dense(L, op, ref: dict, out: torch.Tensor, S: int) -> None:
     f32 gate | up on its own FP8 activations (``dense.mid.rel``), its output (output
     minus FFN input) against the f32 down projection of its own quantized mid
     (``dense.x.rel``), and both its output and SGLang's MLP on the same FFN input
-    against an f32 MLP (``dense.x_vs_fp32.rel``, ``dense.stock_vs_fp32.rel``; their
+    (a bf16 MLP: SGLang's FP8 MLP on the launch's copy) against an f32 MLP
+    (``dense.x_vs_fp32.rel``, ``dense.stock_vs_fp32.rel``; their
     ratio less one is ``dense.excess.rel``). Every rank its shard, summed over the TP
     group. An MXFP4 MLP has no ``dense.mid`` or ``dense.x``: its MXFP4 input and mid
     are SGLang's quantization bitwise (``check_mxfp4.py``)."""
@@ -536,12 +549,27 @@ def dense(L, op, ref: dict, out: torch.Tensor, S: int) -> None:
     mid32 = torch.nn.functional.silu(gu[..., :inter]) * gu[..., inter:]
     f32 = torch.einsum("sni,nhi->sh", mid32, wdn)
     own = [] if parts is None else [parts["down"]]
-    both = tensor_model_parallel_all_reduce(torch.cat(own + [f32], 0).contiguous())
-    f32 = both[-S:]
-    stock = mlp(x.to(torch.bfloat16))
-    # SGLang fuses the dense MLP's TP reduce into the next residual add and norm
-    if not mlp.down_proj.reduce_results:
-        stock = tensor_model_parallel_all_reduce(stock.contiguous())
+    # A bf16 MLP (GLM-5.2's MXFP4 checkpoint) runs on the launch's block-FP8 copy,
+    # which the f32 MLP reads too: against it SGLang's bf16 MLP would carry the copy's
+    # rounding, not an FP8 MLP's. Its stock side is SGLang's per-128 FP8 MLP on the copy.
+    copied = mlp.gate_up_proj.weight.dtype == torch.bfloat16
+    rest = []
+    if copied:
+        gq = torch.einsum("sk,njk->snj", _q128(x.to(torch.bfloat16)), wug)
+        mid_q = torch.nn.functional.silu(gq[..., :inter]) * gq[..., inter:]
+        rest = [torch.einsum("sni,nhi->sh", _q128(mid_q), wdn)]
+    both = tensor_model_parallel_all_reduce(
+        torch.cat(own + [f32] + rest, 0).contiguous()
+    )
+    at = len(own) * S
+    f32 = both[at : at + S]
+    if copied:
+        stock = both[at + S :]
+    else:
+        stock = mlp(x.to(torch.bfloat16))
+        # SGLang fuses the dense MLP's TP reduce into the next residual add and norm
+        if not mlp.down_proj.reduce_results:
+            stock = tensor_model_parallel_all_reduce(stock.contiguous())
     mine = out.float() - a.float()
     values = {
         "dense.attn.rel": _rel(launch_o_proj(op, S), o_ref),
