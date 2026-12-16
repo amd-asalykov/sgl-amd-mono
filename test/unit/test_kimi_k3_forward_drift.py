@@ -28,20 +28,34 @@ PINNED = {
         "e35d07d1e2292cff",
         "_Built.forward",
     ),
+    # SGLang a841149815: the multimodal sequence-parallel gather also needs
+    # pp world size 1 and embeds; routed steps never take that branch
     ("KimiK3LinearForCausalLM", "forward"): (
-        "e30a51aa0f01f5a0",
+        "888cd7741f789536",
         "_Built.language_forward",
     ),
     ("KimiK3LinearModel", "forward"): (
-        "9a6d94921969be24",
+        "de1b4a8b58f8678a",
         "_Built._backbone",
     ),
+    # SGLang #54827 and #57134 changed only the DWDP hooks (on_attn_end, then the
+    # _kda_dwdp -> _dense_dwdp rename); _Built._layer does not reproduce them
+    # SGLang #54663: only the DWDP hooks again (shared-expert DWDP on pure-TP prefill)
     ("KimiK3DecoderLayer", "forward"): (
-        "04f140797269349c",
+        "e35e8f7cc99c5b6a",
         "_Built._layer",
     ),
+    # SGLang #56850 changed only the sequence-parallel gather, which decode and
+    # verify never run
+    # SGLang #54663: an after_gather DWDP hook, None unless DWDP is on
     ("KimiK3DecoderLayer", "_run_self_attn"): (
-        "d0d26643498322e1",
+        "b1a68fb6aa0e511f",
+        "_Built._pre_o_proj",
+    ),
+    # what _run_self_attn runs outside a sequence-parallel prefill
+    ("KimiK3DecoderLayer", "_attend"): (
+        # SGLang #53323 ends it with an NPU-only KV prefetch (a no-op on ROCm)
+        "51156f11b0b3b988",
         "_Built._pre_o_proj",
     ),
 }
