@@ -1,4 +1,4 @@
-"""Qwen3.8-Flash-Next with --monokernel-backend amd on one MI355X: NEXTN verify
+"""Qwen3.8-Flash-Next with --enable-amd-monokernel on one MI355X: NEXTN verify
 steps of up to 8 requests x 4 tokens run the 13 launches. The startup line shows
 the tested batches run them; batches step past the largest width and back (GSM8K
 at 16 requests), the accept length holds, the tokens of covered steps are scored
@@ -31,9 +31,6 @@ from sglang.test.test_utils import (
     terminate_and_kill_process_tree,
 )
 
-from sgl_amd_mono import BACKEND
-from sgl_amd_mono.qwen38_flash_next.spec import NUMERICS
-
 # a cold FlyDSL cache compiles each batch size's launches at its first forward
 LAUNCH_TIMEOUT = 3600
 # 5-shot chat GSM8K, 200 questions, at 1 / 4 / 16 requests, two runs a path: 0.98
@@ -58,7 +55,7 @@ def _launch(extra_env=None, extra_args=(), log=None):
         MODEL,
         DEFAULT_URL_FOR_TEST,
         timeout=LAUNCH_TIMEOUT,
-        other_args=ARGS + ["--monokernel-backend", BACKEND, *extra_args],
+        other_args=ARGS + ["--enable-amd-monokernel", *extra_args],
         env=env,
         return_stdout_stderr=log,
     )
@@ -103,9 +100,15 @@ class TestMonokernelVerify(CustomTestCase):
         # routing is fixed at startup; without this, the other tests could pass on
         # the normal path alone
         logs = _logs(self.logs)
+        # SGLang routes the architecture's family spec, which builds this
+        # checkpoint's own
         self.assertIn(
-            "monokernel qwen38_flash_next_hip on gfx950 runs target_verify steps of "
+            "monokernel qwen4_exp_family on gfx950 runs target_verify steps of "
             f"batch size {list(range(1, 9))} x 4 tokens",
+            logs,
+        )
+        self.assertIn(
+            "monokernel qwen4_exp_family: qwen38_flash_next_hip serves this checkpoint",
             logs,
         )
         # the MTP draft's own steps: SGLang's capture check never sees them, so the
@@ -178,7 +181,10 @@ class TestMonokernelCheck(CustomTestCase):
         ):
             process = _launch(
                 extra_env={"SGLANG_AMD_MONO_CHECK": "1"},
-                extra_args=["--disable-cuda-graph"],
+                extra_args=[
+                    "--disable-decode-cuda-graph",
+                    "--disable-prefill-cuda-graph",
+                ],
                 log=(out, err),
             )
             try:
@@ -190,15 +196,11 @@ class TestMonokernelCheck(CustomTestCase):
         self.assertEqual(len(re.findall(r"monokernel check weights layer \d+", log)), 3)
         steps = re.findall(r"monokernel check step \(\d+ requests.*", log)
         self.assertGreater(len(steps), 100, "too few checked steps")
-        for name, bound in NUMERICS.bounds.items():
-            vals = [
-                float(v) for v in re.findall(rf"{re.escape(name)}=([-\d.e+]+)", log)
-            ]
-            worst = min(vals) if name.endswith("cosine") else max(vals)
-            print(f"{name}: worst {worst}, bound {bound}")
 
 
 class TestMonokernelFault(CustomTestCase):
+    expect_server_exit = True
+
     def test_a_stalled_wait_stops_the_server_without_tokens(self):
         # past startup (the epoch counts verify steps: 200 of them), the first wait
         # stalls; at the deadline (half the watchdog, 60 s at most) the launch stops
@@ -207,7 +209,15 @@ class TestMonokernelFault(CustomTestCase):
             tempfile.NamedTemporaryFile("w+", suffix=".err") as err,
         ):
             process = _launch(
-                extra_env={"SGLANG_AMD_MONO_FAULT_INJECT": "0:1:200"},
+                extra_env={
+                    "SGLANG_AMD_MONO_FAULT_INJECT": "0:1:200",
+                    # the stop faults the GPU on purpose: no crash dumps (the GPU core
+                    # file of the VRAM, py-spy of the scheduler, SGLang's 60 s core-dump
+                    # wait), which would hold the server up past the wait for its stop
+                    "HSA_DISABLE_COREDUMP_ON_EXCEPTION": "1",
+                    "SGLANG_PYSPY_DUMP_BEFORE_CRASH": "0",
+                    "SGLANG_CUDA_COREDUMP_BEFORE_CRASH": "0",
+                },
                 extra_args=["--watchdog-timeout", "120"],
                 log=(out, err),
             )

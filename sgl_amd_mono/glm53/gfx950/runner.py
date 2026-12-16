@@ -12,7 +12,6 @@ own norm."""
 
 from __future__ import annotations
 
-import inspect
 import os
 from functools import partial
 from pathlib import Path
@@ -20,6 +19,8 @@ from typing import Optional
 
 import msgspec
 import torch
+
+from sgl_amd_mono.common.precompile import compile_only
 
 from .config import GLM5_GLOBAL_HEADS, GLM5_GLOBAL_INTER, HIDDEN, KV_LORA, PE_DIM
 from .layout import EH_ARGS, HEAD_TILE, INDEX_DIM, layout
@@ -41,7 +42,9 @@ class Glm53Build(msgspec.Struct, frozen=True):
     the layer starts from the step's tokens and ``vocab_rows`` embedding rows a
     rank; ``eh``: the layer starts from the NextN entry, eh_proj(enorm(e) |
     hnorm(h)); ``head``: the tail, on ``vocab_rows`` LM-head rows a rank;
-    ``mxfp4``: the MoE and dense MLPs in MXFP4."""
+    ``mxfp4``: the MoE and dense MLPs are MXFP4, not block FP8; ``native_fp4``:
+    their rows as MXFP8 on the FP4 MFMA in ATOM's layout (GLM-5.2's checkpoint),
+    else the rows are MXFP4 too (``act_fp4``)."""
 
     rows: int
     tp: int
@@ -59,6 +62,7 @@ class Glm53Build(msgspec.Struct, frozen=True):
     vocab_rows: int = 0
     eh: bool = False
     mxfp4: bool = False
+    native_fp4: bool = False
 
     @property
     def heads(self) -> int:
@@ -147,15 +151,6 @@ class Glm53Step(msgspec.Struct, frozen=True):
     topk: torch.Tensor
 
 
-def compile_only(launch) -> None:
-    """Build the launcher without dispatching its kernels."""
-    # AITER probes the GPU when imported; test/unit imports this module on CPU
-    from aiter.ops.flydsl.kernels.tensor_shim import _preload_compiled
-
-    names = [n for n in inspect.signature(launch.func).parameters if n != "stream"]
-    _preload_compiled(launch, *([0] * len(names)), torch.cuda.current_stream())
-
-
 def ensure_writable_flydsl_cache() -> None:
     """Point FlyDSL at a writable cache (aiter sets a read-only one)."""
     cur = os.environ.get("FLYDSL_RUNTIME_CACHE_DIR")
@@ -222,7 +217,8 @@ class Glm53Runtime:
             tokens=key.tokens,
             head_vocab=key.vocab_rows * key.tp if key.head else 0,
             eh_tiles=key.eh_tiles,
-            act_fp4=key.mxfp4,
+            native_fp4_mfma=key.mxfp4 and key.native_fp4,
+            act_fp4=key.mxfp4 and not key.native_fp4,
         )
         self.launch = build_glm5_monokernel(
             key.rows,
@@ -253,7 +249,9 @@ class Glm53Runtime:
             tail=key.head,
             eh_entry=key.eh,
             expert_mxfp4=key.mxfp4,
-            act_fp4=key.mxfp4,
+            atom_experts=key.mxfp4 and key.native_fp4,
+            native_fp4_mfma=key.mxfp4 and key.native_fp4,
+            act_fp4=key.mxfp4 and not key.native_fp4,
         )
         self.dispatch = partial(_run_compiled, self.launch)
         self.peer = PeerBuffer(self.sy["_bytes"], group, rank, key.tp, device)
@@ -337,6 +335,10 @@ class Glm53LayerOp:
             raise ValueError(
                 f"weights with shuffled={weights.shuffled} on a runtime with "
                 f"fp8_shuffled={key.fp8_shuffled}"
+            )
+        if weights.mxfp4 != key.mxfp4:
+            raise ValueError(
+                f"weights with mxfp4={weights.mxfp4} on a runtime with mxfp4={key.mxfp4}"
             )
         if (eh is not None) != key.eh:
             raise ValueError(
