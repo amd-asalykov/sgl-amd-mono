@@ -130,7 +130,9 @@ def test_a_draft_step_in_capture_pins_the_copy():
     )
     draft = draft_mod._Draft.__new__(draft_mod._Draft)
     draft.lm, draft.seen = lm, set()
-    draft.runner = SimpleNamespace(launch=lambda fb, h: (None, None))
+    draft.runner = SimpleNamespace(
+        block_fp8=False, launch=lambda fb, h, mtp_state: (None, None)
+    )
     draft.head = draft_mod._DraftHead(lm)
     draft.head.refresh()
     q0, s0 = draft.head.weight, draft.head.scale
