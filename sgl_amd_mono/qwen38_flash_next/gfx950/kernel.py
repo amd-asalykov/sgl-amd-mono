@@ -3385,13 +3385,18 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                     NK = L * 128
                     NIK = (NK + THREADS - 1) // THREADS
                     qks = [fx.min(tid + i * THREADS, NK - 1) for i in range(NIK)]
-                    keys = [(tok0 + q // 128, LY.QP_IDX_OFF + 512 + q % 128) for q in qks]
+                    keys = [
+                        (tok0 + q // 128, LY.QP_IDX_OFF + 512 + q % 128) for q in qks
+                    ]
                     if const_expr(reuse_mtp_indices):
                         kall = qp_elems(qp, keys)
                     else:
                         kall = heads_norm_rope(
                             qp,
-                            lambda row: (tok0 + row // 4, LY.QP_IDX_OFF + (row % 4) * 128),
+                            lambda row: (
+                                tok0 + row // 4,
+                                LY.QP_IDX_OFF + (row % 4) * 128,
+                            ),
                             128,
                             ptr(layer, LY.P_IQNORM),
                             r_cos,
